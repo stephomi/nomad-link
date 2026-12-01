@@ -76,6 +76,25 @@ for name in ("meshname", "send", "autosend", "answer", "applyxform", "reverse",
              "scale", "senduv", "sendcolor", "meshid", "geoid"):
     check(node_out.parm(name) is not None, "Out has a `%s` parm" % name)
 
+templates = node_in.parmTemplateGroup()
+check([f.folderType() for f in (templates.findFolder("Connection"), templates.findFolder("Import"))]
+      == [hou.folderType.Tabs, hou.folderType.Tabs], "Connection and Import are tabs")
+check(templates.find("connect").joinsWithNext() and templates.find("port").tags().get("sidefx::slider") == "none"
+      and templates.find("status").type() == hou.parmTemplateType.Label
+      and templates.find("host").conditionals()[hou.parmCondType.DisableWhen] == "{ usehost == 0 }",
+      "Connect sits beside Disconnect, Port has no slider, Status is a label, Host follows Use Custom Host")
+connected = []
+nodes.client().connect = lambda host, port: connected.append((host, port))
+node_in.parm("host").set("10.0.0.5")
+nodes.connect_button({"node": node_in})
+node_in.parm("usehost").set(1)
+nodes.connect_button({"node": node_in})
+del nodes.client().connect
+node_in.parm("usehost").set(0)
+node_in.parm("host").set("")
+check(connected == [("", 48312), ("10.0.0.5", 48312)],
+      "Connect finds Nomad on the network unless Use Custom Host is on: %s" % connected)
+
 inner = node_in.node("build")
 check(inner is not None and inner.parm("scale") is not None,
       "the inner Python SOP got its spare parms")

@@ -148,7 +148,8 @@ def mesh_menu():
 
 def connect_button(kwargs):
     node = kwargs["node"]
-    client().connect(node.evalParm("host").strip(), node.evalParm("port") or DEFAULT_PORT)
+    host = node.evalParm("host").strip() if node.evalParm("usehost") else ""
+    client().connect(host, node.evalParm("port") or DEFAULT_PORT)
     refresh_status()
 
 

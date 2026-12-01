@@ -44,8 +44,8 @@ approve the request the first time. The bridge saves the pair token to
 `$HOUDINI_USER_PREF_DIR/nomad_link_tokens.json`, so later sessions reconnect
 silently.
 
-**Nomad → Houdini.** Drop a *Nomad Link In*, press **Connect** (leave Host empty
-to discover Nomad by UDP broadcast/Bonjour), then **Get Selection** or
+**Nomad → Houdini.** Drop a *Nomad Link In*, press **Connect** on its Connection tab
+(it discovers Nomad by UDP broadcast/Bonjour), then **Get Selection** or
 **Get Scene**. The SOP rebuilds itself as new data arrives, including live
 `mesh_delta` strokes, so it can sit in the network and keep up with sculpting.
 
@@ -123,8 +123,8 @@ loaded: `hou.hda.loadedFiles()` lists `nomad_link.hda`.
 
 **Connect finds nothing.** Discovery needs both devices on the same network, and
 an iPad does not answer a UDP broadcast when it is asleep. Open Nomad's **Link**
-menu first, then type the device's address into **Host** if discovery still
-fails — that menu shows the address.
+menu first, then turn on **Use Custom Host** and type the device's address into
+**Host** if discovery still fails — that menu shows the address.
 
 **Meshes arrive inside-out.** Toggle **Flip Winding** on the node in question.
 

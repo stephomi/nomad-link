@@ -59,30 +59,48 @@ def syncing(template):
     return template
 
 
+def joined(*templates):
+    """`templates` on one line in the parameter pane, each joined with the next."""
+    for template in templates[:-1]:
+        template.setJoinWithNext(True)
+    return list(templates)
+
+
 def connection_folder():
+    use_host = toggle("usehost", "Use Custom Host", False,
+                      "Connect to Host instead of finding Nomad on the network.")
     host = hou.StringParmTemplate("host", "Host", 1, default_value=("",))
-    host.setHelp("Nomad's address. Leave empty to discover it (UDP broadcast + Bonjour).")
+    host.setHelp("Nomad's address, used when Use Custom Host is on.")
+    host.setConditional(hou.parmCondType.DisableWhen, "{ usehost == 0 }")
     port = hou.IntParmTemplate("port", "Port", 1, default_value=(48312,))
-    status = hou.StringParmTemplate("status", "Status", 1, default_value=("Disconnected",))
-    status.setConditional(hou.parmCondType.DisableWhen, "{ 1 == 1 }")  # read-only display
+    port.setTags({"sidefx::slider": "none"})
+    status = hou.LabelParmTemplate("status", "Status", column_labels=("Disconnected",))
     return hou.FolderParmTemplate(
         "connection", "Connection",
-        (host, port,
-         button("connect", "Connect", "connect_button"),
-         button("disconnect", "Disconnect", "disconnect_button"),
-         status),
-        folder_type=hou.folderType.Simple,
+        joined(button("connect", "Connect", "connect_button"),
+               button("disconnect", "Disconnect", "disconnect_button"))
+        + [use_host, host, port, status],
+        folder_type=hou.folderType.Tabs,
     )
 
 
-def transform_parms(reverse_help):
+def fetch_buttons(clear_help):
+    return joined(button("getsel", "Get Selection", "get_selection",
+                         "Ask Nomad for its current selection."),
+                  button("getscene", "Get Scene", "get_scene",
+                         "Ask Nomad for every object in the scene."),
+                  button("clear", "Clear Cache", "clear_button", clear_help))
+
+
+def scale_parm(help_text):
     scale = hou.FloatParmTemplate("scale", "Scale", 1, default_value=(1.0,), min=0.001, max=100.0)
-    scale.setHelp("Uniform scale applied to positions crossing the link.")
-    return [
-        toggle("applyxform", "Apply Object Transform", True),
-        toggle("reverse", "Flip Winding", True, reverse_help),
-        scale,
-    ]
+    scale.setHelp(help_text)
+    return scale
+
+
+def transform_toggles(reverse_help):
+    return [toggle("applyxform", "Apply Object Transform", True),
+            toggle("reverse", "Flip Winding", True, reverse_help)]
 
 
 def in_parm_group():
@@ -99,19 +117,14 @@ def in_parm_group():
 
     group.append(hou.FolderParmTemplate(
         "import", "Import",
-        [button("getsel", "Get Selection", "get_selection",
-                "Ask Nomad for its current selection."),
-         button("getscene", "Get Scene", "get_scene",
-                "Ask Nomad for every object in the scene."),
-         button("clear", "Clear Cache", "clear_button",
-                "Forget everything received so far. The cache is shared by the "
-                "session, so deleting the node does not reset it."),
-         source]
-        + transform_parms("Nomad (glTF) is counter-clockwise front-facing, Houdini is clockwise.")
+        fetch_buttons("Forget everything received so far. The cache is shared by the "
+                      "session, so deleting the node does not reset it.")
+        + [source, scale_parm("Uniform scale applied to positions crossing the link.")]
+        + transform_toggles("Nomad (glTF) is counter-clockwise front-facing, Houdini is clockwise.")
         + [toggle("importuv", "Import UVs", True),
            toggle("importcolor", "Import Colour and Paint", True),
            toggle("importgroups", "Import Face Groups", True)],
-        folder_type=hou.folderType.Simple,
+        folder_type=hou.folderType.Tabs,
     ))
     # new Nomad data recooks the SOP through invalidateOutput (nodes.refresh_inputs)
     return group
@@ -128,17 +141,18 @@ def out_parm_group():
 
     group.append(hou.FolderParmTemplate(
         "export", "Export",
-        [name,
-         button("send", "Send to Nomad", "send_button"),
+        [button("send", "Send to Nomad", "send_button"),
+         name,
+         scale_parm("Uniform scale applied to positions crossing the link."),
          toggle("autosend", "Auto Send on Change", False,
                 "Send once per cook. Leave off for heavy geometry."),
          toggle("answer", "Answer Nomad's Get", True,
                 "Reply to request_selection / request_scene with this geometry.")]
-        + transform_parms("Houdini is clockwise front-facing, Nomad (glTF) is counter-clockwise.")
+        + transform_toggles("Houdini is clockwise front-facing, Nomad (glTF) is counter-clockwise.")
         + [toggle("senduv", "Send UVs", True),
            toggle("sendcolor", "Send Colour and Paint", True),
            mesh_id, geo_id],
-        folder_type=hou.folderType.Simple,
+        folder_type=hou.folderType.Tabs,
     ))
     return group
 
@@ -148,27 +162,19 @@ def import_parm_group():
     group = hou.ParmTemplateGroup()
     group.append(connection_folder())
 
-    scale = hou.FloatParmTemplate("scale", "Scale", 1, default_value=(1.0,), min=0.001, max=100.0)
-    scale.setHelp("Uniform scale applied to positions and transforms.")
-
     group.append(hou.FolderParmTemplate(
         "import", "Import",
-        [button("getsel", "Get Selection", "get_selection",
-                "Ask Nomad for its current selection."),
-         button("getscene", "Get Scene", "get_scene",
-                "Ask Nomad for every object in the scene."),
-         button("clear", "Clear Cache", "clear_button",
-                "Forget everything received so far. The cache is shared by the "
-                "session, so deleting the node does not reset it -- use this after "
-                "loading a different project in Nomad."),
-         button("enablesync", "Enable All Sync Channels", "enable_sync",
-                "Nomad ships with sync_lights and sync_materials off, so those "
-                "edits only arrive on an explicit Get Scene until this is set."),
-         syncing(toggle("importmaterials", "Import Materials", True,
-                        "Nomad's materials as USD MaterialX Builders in the materials "
-                        "library inside this node, with their textures.")),
-         syncing(scale)],
-        folder_type=hou.folderType.Simple,
+        fetch_buttons("Forget everything received so far. The cache is shared by the "
+                      "session, so deleting the node does not reset it -- use this after "
+                      "loading a different project in Nomad.")
+        + [button("enablesync", "Enable All Sync Channels", "enable_sync",
+                  "Nomad ships with sync_lights and sync_materials off, so those "
+                  "edits only arrive on an explicit Get Scene until this is set."),
+           syncing(scale_parm("Uniform scale applied to positions and transforms.")),
+           syncing(toggle("importmaterials", "Import Materials", True,
+                          "Nomad's materials as USD MaterialX Builders in the materials "
+                          "library inside this node, with their textures."))],
+        folder_type=hou.folderType.Tabs,
     ))
     return group
 
