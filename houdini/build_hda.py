@@ -104,9 +104,7 @@ def in_parm_group():
            toggle("importgroups", "Import Face Groups", True)],
         folder_type=hou.folderType.Simple,
     ))
-
-    # bumped by the client whenever new data lands, which is what recooks the SOP
-    group.append(hidden(hou.IntParmTemplate("revision", "Revision", 1, default_value=(0,))))
+    # new Nomad data recooks the SOP through invalidateOutput (nodes.refresh_inputs)
     return group
 
 
@@ -186,7 +184,6 @@ def import_parm_group():
          scale, light_scale],
         folder_type=hou.folderType.Simple,
     ))
-    group.append(hidden(hou.IntParmTemplate("revision", "Revision", 1, default_value=(0,))))
     return group
 
 
@@ -237,9 +234,11 @@ def build_out(container):
     prim_sizes.setInput(0, vertex_points)
     out = subnet.createNode("null", "OUT")
     out.setInput(0, prim_sizes)
-    send = subnet.createNode("python", "send")
+    # input 0 passes through untouched; input 1, the converted branch, is read only when sending
+    send =subnet.createNode("python", "send")
     send.parm("python").set("import nomad_link\nnomad_link.cook_out(hou.pwd())\n")
-    send.setInput(0, out)
+    send.setInput(0, indirect)
+    send.setInput(1, out)
     output = subnet.createNode("output", "output0")
     output.setInput(0, send)
     output.setDisplayFlag(True)
@@ -297,7 +296,7 @@ def main():
 
     subnet, build = build_in(container)
     make_asset(subnet, "build", "nomad_link_in", "Nomad Link In", in_parm_group(),
-               ("revision", "source", "applyxform", "reverse", "scale",
+               ("source", "applyxform", "reverse", "scale",
                 "importuv", "importcolor", "importgroups"), 0, 0)
 
     subnet, send = build_out(container)
@@ -308,7 +307,7 @@ def main():
     stage = hou.node("/stage")
     subnet, build = build_import(stage)
     make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
-               ("revision", "scale", "lightscale", "importmaterials", "importlights",
+               ("scale", "lightscale", "importmaterials", "importlights",
                 "importcameras", "importenv", "matstyle", "envpath"), 0, 1)
 
     container.destroy()

@@ -7,6 +7,7 @@ object_state, and an outgoing mesh_full. Runs outside Houdini:
 import importlib
 import json
 import os
+import struct
 import sys
 
 import numpy
@@ -121,10 +122,8 @@ nomad.send({"type": "material", "mesh_id": "cube1", "live_sync": False, "materia
 }})
 check(wait(lambda: "cube1" in link.materials), "material lands in the cache")
 check(link.materials["cube1"]["roughness"] == 0.4, "material values stored")
-# the request is deferred until the transfer is quiet: anything sent mid-transfer
-# stalls Nomad's sender
-check(wait(lambda: any(h.get("type") == "request_texture" for h, _ in nomad.received), 14.0),
-      "an unknown texture_id is requested once the link is properly quiet (section 10.2)")
+check(wait(lambda: any(h.get("type") == "request_texture" for h, _ in nomad.received), 1.0),
+      "an unknown texture_id is requested at once (section 10.2)")
 
 nomad.send({"type": "texture", "texture_id": "tex1", "name": "skin.png", "binary_size": 4},
            b"\x89PNG")
@@ -181,7 +180,35 @@ for name in ("material", "light", "camera_object", "texture", "shading_config"):
 check("camera" not in nomad.hello["capabilities"],
       "we do not advertise `camera`: that would promise our working view")
 
+nomad.send({"type": "mesh_instance", "mesh_id": "cube4", "geometry_id": "geo1", "name": "Copy",
+            "world_matrix": list(convert.IDENTITY)})
+check(wait(lambda: "cube4" in link.meshes), "a second instance of geo1 arrives")
+six = numpy.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 1, 0], [1, 1, 0], [2, 1, 0]], "<f4")
+nomad.send(*convert.encode_mesh(
+    mesh_id="cube1", geometry_id="geo1", name="Nomad Cube", positions=six,
+    sizes=numpy.array([4, 4], "i4"), corners=numpy.array([0, 1, 4, 3, 1, 2, 5, 4], "i4"),
+    ngon=True))
+check(wait(lambda: len(link.meshes["cube1"]["positions"]) == 6), "the owner gets new topology")
+check(len(link.meshes["cube4"]["positions"]) == 6 and link.meshes["cube4"]["name"] == "Copy",
+      "its instance follows it and keeps its own name")
+
+nomad.send({"type": "ping"})
+check(wait(lambda: nomad.first("pong")[0] is not None), "a ping is answered with a pong")
+
+nomad.send({"type": "texture", "texture_id": "../../escape", "name": "x.png",
+            "binary_size": 3}, b"PNG")
+check(wait(lambda: "../../escape" in link.textures), "a texture with a path-like id is cached")
+escaped = link.textures["../../escape"]["path"]
+check(os.path.dirname(escaped) == client_module.texture_cache(),
+      "and its file stays in the cache folder")
+os.remove(escaped)
+
 os.remove(cached)
+
+nomad.socket.sendall(struct.pack("!II", 2, 0) + b"[]")
+check(wait(lambda: link.status == "Error"), "a non-object header closes the connection")
+link.pump()
+check(True, "and the pump still runs")
 link.disconnect()
 os.remove(client_module._token_path())
 print("\nall good")

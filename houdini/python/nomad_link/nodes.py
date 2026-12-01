@@ -27,8 +27,11 @@ ID_NAMESPACE = uuid.UUID("6f9c1f2a-0e3d-4f1b-9a77-1a2b3c4d5e6f")
 VERTEX_POINT = "nomad_vtxpt"
 PRIM_SIZE = "nomad_nvtx"
 
-CHANNELS = (("Cd", "color", 3), ("Alpha", "alpha", 1), ("rough", "rough", 1),
-            ("metallic", "metallic", 1), ("mask", "mask", 1), ("density", "density", 1))
+CHANNELS =(("Cd", "color", 3, 1.0, True), ("Alpha", "alpha", 1, 1.0, True),
+            ("rough", "rough", 1, 0.3, True), ("metallic", "metallic", 1, 0.0, True),
+            ("mask", "mask", 1, 1.0, False), ("density", "density", 1, 0.0, False))
+
+_built = {}
 
 
 # ------------------------------------------------------------------ utilities
@@ -46,6 +49,13 @@ def _eval(node, name, default=0):
     """Parm from the node itself, else from the asset above it."""
     parm = node.parm(name) or (node.parent().parm(name) if node.parent() else None)
     return parm.eval() if parm is not None else default
+
+
+def _set_quietly(parm, value):
+    """Set a parm the link keeps for itself, off the undo stack (manual: /hom/state_undo)."""
+    if parm is not None and parm.eval() != value:
+        with hou.undos.disabler():
+            parm.set(value)
 
 
 def _set_attrib(geo, kind, name, values, size, default=0.0, integer=False):
@@ -82,24 +92,20 @@ def refresh_status():
     """Just the status field: cheap, and no cook depends on it."""
     text = status_text()
     for node in list(_instances(IN_TYPE)) + list(_instances(OUT_TYPE)) + list(_import_lops()):
-        parm = node.parm("status")
-        if parm is not None and parm.evalAsString() != text:
-            parm.set(text)
+        _set_quietly(node.parm("status"), text)
 
 
-def refresh_inputs(revision):
+def refresh_inputs():
     """Called from the pump when the cache changed: dirty every reading node."""
     for node in list(_instances(IN_TYPE)) + list(_import_lops()):
-        parm = node.parm("revision")
-        if parm is not None and parm.eval() != revision:
-            parm.set(revision)
+        (node.node("build") or node).invalidateOutput()
     refresh_status()
 
 
 def store_mesh_id(node_path, mesh_id):
     node = hou.node(node_path)
-    if node is not None and mesh_id and node.evalParm("meshid") != mesh_id:
-        node.parm("meshid").set(mesh_id)
+    if node is not None and mesh_id:
+        _set_quietly(node.parm("meshid"), mesh_id)
 
 
 def mesh_menu():
@@ -117,14 +123,13 @@ def mesh_menu():
 
 def connect_button(kwargs):
     node = kwargs["node"]
-    link = client()
-    link.connect(node.evalParm("host").strip(), node.evalParm("port") or DEFAULT_PORT)
-    refresh_inputs(link.revision)
+    client().connect(node.evalParm("host").strip(), node.evalParm("port") or DEFAULT_PORT)
+    refresh_status()
 
 
 def disconnect_button(kwargs):
     client().disconnect()
-    refresh_inputs(client().revision)
+    refresh_status()
 
 
 def enable_sync(kwargs):
@@ -136,7 +141,7 @@ def enable_sync(kwargs):
 def clear_button(kwargs):
     """Forget the cached scene: Nomad has moved on to a different project."""
     client().clear()
-    refresh_inputs(client().revision)
+    refresh_inputs()
 
 
 def get_selection(kwargs):
@@ -159,10 +164,7 @@ def send_button(kwargs):
 
 def cook_in(sop):
     started = time.time()
-    geo = sop.geometry()
     link = client()
-    _eval(sop, "revision")  # cook dependency: new Nomad data bumps this
-
     source = _eval(sop, "source", "__all__")
     scale = _eval(sop, "scale", 1.0) or 1.0
     world = _eval(sop, "applyxform", 1)
@@ -176,15 +178,39 @@ def cook_in(sop):
     meshes = [m for m in meshes if m.get("visible", True)]
     if not meshes:
         return
+    channels = [channel for channel in CHANNELS
+                if (want_color or not channel[4]) and any(channel[1] in m for m in meshes)]
 
-    positions, sizes, corners, uvs, names, prim_counts = [], [], [], [], [], []
+    shape = (reverse, want_uv, want_groups, tuple(channel[0] for channel in channels),
+             tuple((m["mesh_id"], m.get("topology"), m["name"]) for m in meshes))
+    built = _built.get(sop.sessionId())
+    if built is None or built[0] != shape:
+        geometry = hou.Geometry()
+        _build_shape(geometry, meshes, reverse, want_uv, want_groups, channels)
+        _forget_deleted_nodes()
+        built = _built[sop.sessionId()] = (shape, geometry)
+
+    geo = sop.geometry()
+    geo.copy(built[1])
+    _write_points(geo, meshes, world, scale, channels)
+    link.record_cook(time.time() - started)
+
+
+def _forget_deleted_nodes():
+    for session_id in list(_built):
+        if hou.nodeBySessionId(session_id) is None:
+            del _built[session_id]
+
+
+def _floats(values):
+    """float32 bytes for the hou.Geometry ...FromString setters (manual: /hom/hou/Geometry)."""
+    return numpy.ascontiguousarray(values, "<f4").tobytes()
+
+
+def _build_shape(geo, meshes, reverse, want_uv, want_groups, channels):
+    sizes, corners, uvs, names, prim_counts = [], [], [], [], []
     point_base = 0
     for mesh in meshes:
-        points = mesh["positions"]
-        if world:
-            points = convert.transform_points(points, mesh["world_matrix"])
-        positions.append(points * scale)
-
         mesh_sizes = numpy.asarray(mesh["sizes"], numpy.int32)
         mesh_corners = numpy.asarray(mesh["corners"], numpy.int64)
         permutation = convert.reverse_permutation(mesh_sizes) if reverse else None
@@ -208,13 +234,12 @@ def cook_in(sop):
             )))
         else:
             uvs.append(numpy.zeros((corner_count, 3), numpy.float32))
-        point_base += len(points)
+        point_base += len(mesh["positions"])
 
-    positions = numpy.concatenate(positions)
     sizes = numpy.concatenate(sizes)
     corners = numpy.concatenate(corners)
 
-    _create_points(geo, positions)
+    _create_points(geo, numpy.zeros((point_base, 3)))  # placed by _write_points
     unique = numpy.unique(sizes)
     if len(unique) == 1:
         faces = corners.reshape(-1, int(unique[0])).tolist()
@@ -223,14 +248,11 @@ def cook_in(sop):
     geo.createPolygons(faces)
 
     if want_uv and any("texcoords" in m for m in meshes):
-        _set_attrib(geo, hou.attribType.Vertex, "uv", numpy.concatenate(uvs), 3)
-    if want_color:
-        _point_channel(geo, meshes, "color", "Cd", 3, 1.0)
-        _point_channel(geo, meshes, "alpha", "Alpha", 1, 1.0)
-        _point_channel(geo, meshes, "rough", "rough", 1, 0.3)
-        _point_channel(geo, meshes, "metallic", "metallic", 1, 0.0)
-    _point_channel(geo, meshes, "mask", "mask", 1, 1.0)
-    _point_channel(geo, meshes, "density", "density", 1, 0.0)
+        geo.addAttrib(hou.attribType.Vertex, "uv", (0.0, 0.0, 0.0))
+        geo.setVertexFloatAttribValuesFromString("uv", _floats(numpy.concatenate(uvs)))
+    for attrib, _key, size, default, _paint in channels:
+        geo.addAttrib(hou.attribType.Point, attrib,
+                      tuple([default] * size) if size > 1 else default)
     if want_groups:
         _face_channel(geo, meshes, "face_group", "nomad_face_group", offset_ids=True)
     _face_channel(geo, meshes, "face_hidden", "nomad_face_hidden")
@@ -247,7 +269,25 @@ def cook_in(sop):
 
     geo.addAttrib(hou.attribType.Global, "nomad_mesh_ids", "")
     geo.setGlobalAttribValue("nomad_mesh_ids", " ".join(m["mesh_id"] for m in meshes))
-    link.record_cook(time.time() - started)
+
+
+def _write_points(geo, meshes, world, scale, channels):
+    """What a mesh_delta changes: the positions, transformed and scaled, and the paint."""
+    positions = []
+    for mesh in meshes:
+        points = mesh["positions"]
+        if world:
+            points = convert.transform_points(points, mesh["world_matrix"])
+        positions.append(points * scale)
+    geo.setPointFloatAttribValuesFromString("P", _floats(numpy.concatenate(positions)))
+    for attrib, key, size, default, _paint in channels:
+        blocks = []
+        for mesh in meshes:
+            count = len(mesh["positions"])
+            values = mesh.get(key)
+            blocks.append(numpy.full((count, size), default, numpy.float32) if values is None
+                          else numpy.asarray(values, numpy.float32).reshape(count, size))
+        geo.setPointFloatAttribValuesFromString(attrib, _floats(numpy.concatenate(blocks)))
 
 
 def _create_points(geo, positions):
@@ -256,20 +296,6 @@ def _create_points(geo, positions):
         geo.createPoints(values)
     except TypeError:
         geo.createPoints(values.tolist())
-
-
-def _point_channel(geo, meshes, key, attrib, size, default):
-    if not any(key in mesh for mesh in meshes):
-        return
-    blocks = []
-    for mesh in meshes:
-        count = len(mesh["positions"])
-        values = mesh.get(key)
-        if values is None:
-            blocks.append(numpy.full((count, size), default, numpy.float32))
-        else:
-            blocks.append(numpy.asarray(values, numpy.float32).reshape(count, size))
-    _set_attrib(geo, hou.attribType.Point, attrib, numpy.concatenate(blocks), size, default)
 
 
 def _face_channel(geo, meshes, key, attrib, offset_ids=False):
@@ -308,7 +334,6 @@ def cook_import(lop):
 
     usd.report_problems = _note
 
-    _eval(lop, "revision")  # cook dependency: new Nomad data bumps this
     started = time.time()
     usd.author_scene(
         lop.editableStage(),
@@ -330,7 +355,7 @@ def cook_import(lop):
 def cook_out(sop):
     """Pass-through cook; sends when Auto Send is on and the input changed."""
     if _eval(sop, "autosend", 0) and client().connected:
-        send_geometry(sop.parent(), sop.geometry())
+        send_geometry(sop.parent(), sop.inputs()[1].geometry())
 
 
 def answer_request(header):
@@ -367,8 +392,8 @@ def _acked_id(node):
         if other == node or other.evalParm("meshid") != mesh_id:
             continue
         if other.sessionId() < node.sessionId():
-            node.parm("meshid").set("")
-            node.parm("geoid").set("")
+            _set_quietly(node.parm("meshid"), "")
+            _set_quietly(node.parm("geoid"), "")
             return ""
     return mesh_id
 
@@ -419,7 +444,7 @@ def send_geometry(node, geo, request_id=""):
     point_attribs = {}
     if node.evalParm("sendcolor"):
         count = len(positions)
-        for attrib, key, size in CHANNELS:
+        for attrib, key, size, _default, _paint in CHANNELS:
             if geo.findPointAttrib(attrib) is None:
                 continue
             values = numpy.array(geo.pointFloatAttribValues(attrib), numpy.float32)

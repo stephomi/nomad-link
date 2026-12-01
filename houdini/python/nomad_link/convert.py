@@ -8,6 +8,8 @@ counter-clockwise-front), hence the `reverse` flags below.
 Nothing in this module imports hou except the geometry builder, so the codecs
 can be unit tested outside Houdini.
 """
+import math
+
 import numpy
 
 IDENTITY = [1.0 if i % 5 == 0 else 0.0 for i in range(16)]
@@ -187,6 +189,8 @@ def decode_mesh(header, binary):
         dtype = "u2" if scale > 255.0 else "u1"
         mesh[houdini_name] = _read(binary, offset, count, dtype).astype(numpy.float32) / scale
 
+    validate_topology(mesh)
+
     # positions in mesh_full are the BASE: sculpt layers carry sparse deltas that
     # the client applies, which is why a posed character arrives unposed without
     # this. Paint is the other way round -- the plain channels are already
@@ -207,29 +211,64 @@ def decode_mesh(header, binary):
     return mesh
 
 
+def validate_topology(mesh):
+    """Raise ValueError when a face or uv index points outside the mesh's own arrays."""
+    count = len(mesh["positions"])
+    sizes, corners = mesh["sizes"], mesh["corners"]
+    if int(numpy.sum(sizes, dtype=numpy.int64)) != len(corners) or (len(sizes) and sizes.min() < 1):
+        raise ValueError("face sizes do not add up to the corner count")
+    if len(corners) and (corners.min() < 0 or corners.max() >= count):
+        raise ValueError("a face corner points outside the %d vertices" % count)
+    corner_uv = mesh.get("corner_uv")
+    if corner_uv is not None:
+        if len(corner_uv) != len(corners):
+            raise ValueError("uv indices do not match the corners")
+        if len(corner_uv) and (corner_uv.min() < 0 or corner_uv.max() >= len(mesh["texcoords"])):
+            raise ValueError("a uv index points outside the texcoords")
+
+
 def apply_delta(mesh, header, binary):
-    """mesh_delta -> patch the cached mesh in place. False if topology moved on."""
+    """mesh_delta -> patch the cached mesh in place, all or nothing; False: refetch the mesh."""
     if int(header.get("vertex_count", len(mesh["positions"]))) != len(mesh["positions"]):
         return False
     count = int(header["count"])
     indices = _read(binary, header["index_offset"], count, "<u4").astype(numpy.int64)
+    if count and indices.max() >= len(mesh["positions"]):
+        raise ValueError("mesh_delta index outside the mesh")
+    updates = []
     if "position_offset" in header:
-        mesh["positions"][indices] = _read(
-            binary, header["position_offset"], count * 3, "<f4"
-        ).reshape(-1, 3)
-    if "color_offset" in header and "color" in mesh:
-        mesh["color"][indices] = decode_rgbm(binary, header["color_offset"], count)
-    if "opacity_offset" in header and "alpha" in mesh:
-        mesh["alpha"][indices] = _read(binary, header["opacity_offset"], count, "u1").astype(numpy.float32) / 255.0
+        updates.append(("positions", _read(
+            binary, header["position_offset"], count * 3, "<f4").reshape(-1, 3)))
+    if "color_offset" in header:
+        updates.append(("color", decode_rgbm(binary, header["color_offset"], count)))
+    if "opacity_offset" in header:
+        updates.append(("alpha", _read(binary, header["opacity_offset"], count, "u1")
+                        .astype(numpy.float32) / 255.0))
     for houdini_name, channel, _fmt, scale in SCALAR_CHANNELS:
         offset = header.get(channel + "_offset")
-        if offset is None or houdini_name not in mesh:
-            continue
-        dtype = "u2" if scale > 255.0 else "u1"
-        mesh[houdini_name][indices] = _read(binary, offset, count, dtype).astype(numpy.float32) / scale
+        if offset is not None:
+            dtype = "u2" if scale > 255.0 else "u1"
+            updates.append((houdini_name,
+                            _read(binary, offset, count, dtype).astype(numpy.float32) / scale))
+    if any(key not in mesh for key, _values in updates):
+        return False
+    for key, values in updates:
+        mesh[key][indices] = values
     if "world_matrix" in header:
         mesh["world_matrix"] = list(header["world_matrix"])
     return True
+
+
+def uv_transform(channel):
+    """A channel's uv (translation, scale, rotation in radians) in Houdini's v-up space, or None."""
+    offset = [float(v) for v in (channel.get("offset") or (0.0, 0.0))[:2]]
+    scale = [float(v) for v in (channel.get("scale") or (1.0, 1.0))[:2]]
+    rotation = float(channel.get("rotation", 0.0))
+    if offset == [0.0, 0.0] and scale == [1.0, 1.0] and rotation == 0.0:
+        return None
+    translation = (offset[0] + math.sin(rotation) * scale[1],
+                   1.0 - offset[1] - math.cos(rotation) * scale[1])
+    return translation, (scale[0], scale[1]), rotation
 
 
 # ------------------------------------------------------------------- encoding

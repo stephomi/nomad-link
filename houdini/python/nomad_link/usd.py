@@ -94,6 +94,7 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
         pass  # a LOP edits a sublayer and cannot set stage metadata; Houdini is Y-up already
     written = []
     taken = set()
+    problems = []  # one bad object or material must not truncate the scene
 
     materials = {}
     keys = {}
@@ -112,7 +113,11 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
             name = mesh["name"] if mesh else key
             path = unique_child(MATERIALS, name, material_names)
             builder = openpbr.author if material_style == "openpbr" else author_material
-            materials[key] = builder(stage, path, block, cache.textures, mesh)
+            try:
+                materials[key] = builder(stage, path, block, cache.textures, mesh)
+            except Exception as exc:
+                problems.append("material %s: %s" % (name, exc))
+                continue
             written.append(path)
 
     # objects nest under their parent when Nomad names one, else under /nomad
@@ -153,13 +158,12 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
             order[link_id]))
 
     names = {"": taken}
-    problems = []
 
     def author_branch(parent_id, parent_path):
         for link_id in children.get(parent_id, ()):
             try:
                 path = author_one(parent_id, parent_path, link_id)
-            except Exception as exc:  # one bad object must not truncate the scene
+            except Exception as exc:
                 problems.append("%s: %s" % (entries[link_id][1].get("name", link_id), exc))
                 continue
             written.append(path)
@@ -299,6 +303,11 @@ def author_mesh(stage, path, mesh, scale=1.0, matrix_values=None):
 
     if "face_group" in mesh:
         author_face_groups(geom, mesh)
+    if "face_hidden" in mesh:
+        # Nomad's hidden faces: USD's holeIndices are faces not drawn or rendered
+        hidden = numpy.flatnonzero(numpy.asarray(mesh["face_hidden"]))
+        if len(hidden):
+            geom.CreateHoleIndicesAttr(_array(hidden, Vt.IntArray, "i4"))
 
     prim.SetCustomDataByKey("nomad:mesh_id", mesh.get("mesh_id", ""))
     if mesh.get("locked"):
@@ -311,11 +320,12 @@ def author_face_groups(geom, mesh):
     """Nomad face groups become UsdGeomSubsets, one per group that has faces."""
     groups = numpy.asarray(mesh["face_group"], numpy.int32)
     names = list(mesh.get("face_group_names", ()))
+    taken = set()  # "Group 1" and "Group_1" are one identifier: each gets its own subset
     for index in numpy.unique(groups):
         faces = numpy.flatnonzero(groups == index)
         label = names[index] if index < len(names) else "group%d" % index
         subset = UsdGeom.Subset.CreateGeomSubset(
-            geom, Tf.MakeValidIdentifier(label), UsdGeom.Tokens.face,
+            geom, unique_child("", label, taken)[1:], UsdGeom.Tokens.face,
             _array(faces, Vt.IntArray, "i4"), "nomadFaceGroup",
         )
         subset.GetPrim().SetCustomDataByKey("nomad:face_group", int(index))
@@ -422,7 +432,16 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
         "sRGB" if is_colour else "raw")
 
     factor = channel.get("factor")
-    if factor is not None:
+    if name == "normal":
+        # tangent normal to [-1, 1] (scale 2, bias -1); factor is x/y strength, neg_y flips green
+        strength =float(factor[0] if isinstance(factor, (list, tuple)) else factor) \
+            if factor is not None else 1.0
+        flip = -1.0 if channel.get("neg_y") else 1.0
+        node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(2.0 * strength, 2.0 * strength * flip, 2.0, 1.0))
+        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(-strength, -strength * flip, -1.0, 0.0))
+    elif factor is not None:
         values = [float(f) for f in factor] if isinstance(factor, (list, tuple)) else [float(factor)] * 3
         node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
             Gf.Vec4f(values[0], values[1 % len(values)], values[2 % len(values)], 1.0))
@@ -446,21 +465,16 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
 
 def uv_transform(stage, path, name, channel, reader):
     """Nomad's per-channel uv offset/scale/rotation as a UsdTransform2d."""
-    offset = channel.get("offset", [0.0, 0.0])
-    scale = channel.get("scale", [1.0, 1.0])
-    rotation = float(channel.get("rotation", 0.0))
-    if list(offset) == [0.0, 0.0] and list(scale) == [1.0, 1.0] and rotation == 0.0:
+    transform = convert.uv_transform(channel)
+    if transform is None:
         return None
+    translation, scale, rotation = transform
     node = UsdShade.Shader.Define(stage, "%s/%s_uv" % (path, Tf.MakeValidIdentifier(name)))
     node.CreateIdAttr("UsdTransform2d")
     node.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(
         reader.ConnectableAPI(), "result")
-    # our st is v-flipped relative to Nomad, which turns T + Rz(-r).S into
-    # T' + Rz(r).S' with T' = (Tx, 1-Ty) and S' = (Sx, -Sy)
-    node.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(float(offset[0]), 1.0 - float(offset[1])))
-    node.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(float(scale[0]), -float(scale[1])))
+    node.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*translation))
+    node.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*scale))
     node.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(math.degrees(rotation))
     node.CreateOutput("result", Sdf.ValueTypeNames.Float2)
     return node
@@ -548,8 +562,7 @@ def author_environment(stage, display, textures, light_scale=1.0, search_path=""
     _key, rotation = environment_value(display, "rotation")
     if rotation:
         # Nomad rotates the environment about up (+Y); USD wants an xform op
-        UsdGeom.Xformable(prim).AddRotateYOp().Set(math.degrees(float(rotation))
-                                                   if abs(float(rotation)) <= 6.284 else float(rotation))
+        UsdGeom.Xformable(prim).AddRotateYOp().Set(float(rotation))
 
     _key, enabled = environment_value(display, "enable")
     if enabled is not None and not enabled:
@@ -595,7 +608,7 @@ def author_light(stage, path, light, scale=1.0, light_scale=1.0, matrix_values=N
 
     prim.CreateIntensityAttr(intensity * light_scale)
     colour = light.get("color")
-    if colour is not None:
+    if colour is not None and not light.get("use_kelvin"):  # kelvin replaces colour (PROTOCOL 10)
         prim.CreateColorAttr(Gf.Vec3f(*colour[:3]))
     if light.get("use_kelvin"):
         prim.CreateEnableColorTemperatureAttr(True)

@@ -68,17 +68,17 @@ node_out = container.createNode("nomad_link_out")
 
 for name in ("host", "port", "connect", "disconnect", "status", "getsel", "getscene",
              "source", "applyxform", "reverse", "scale", "importuv", "importcolor",
-             "importgroups", "revision"):
+             "importgroups"):
     check(node_in.parm(name) is not None, "In has a `%s` parm" % name)
 for name in ("meshname", "send", "autosend", "answer", "applyxform", "reverse",
              "scale", "senduv", "sendcolor", "meshid", "geoid"):
     check(node_out.parm(name) is not None, "Out has a `%s` parm" % name)
 
 inner = node_in.node("build")
-check(inner is not None and inner.parm("revision") is not None,
+check(inner is not None and inner.parm("scale") is not None,
       "the inner Python SOP got its spare parms")
-check(inner.parm("revision").expression() == 'ch("../revision")',
-      "spare parms reference the asset: %s" % inner.parm("revision").expression())
+check(inner.parm("scale").expression() == 'ch("../scale")',
+      "spare parms reference the asset: %s" % inner.parm("scale").expression())
 check(node_in.node("build").parm("source").expression() == 'chs("../source")',
       "string parms use chs()")
 
@@ -92,11 +92,12 @@ check(wait(link, lambda: link.connected and link.nomad_version == "2.0"),
       "Houdini connects and pairs")
 
 # ---------------------------------------------------------------- Nomad -> Houdini
+undo_steps = len(hou.undos.undoLabels())
 nomad.send(*nomad_quad_and_tri())
-check(wait(link, lambda: "m1" in link.meshes), "mesh_full lands in the cache")
+check(wait(link, lambda: "m1" in link.meshes), "mesh_full reaches the cache")
 # the refresh is coalesced, so it lands a pump or two after the data does
-check(wait(link, lambda: node_in.evalParm("revision") > 0),
-      "the In SOP's revision parm was bumped")
+check(wait(link, lambda: len(node_in.geometry().points()) == 5),
+      "the In SOP recooked with the new mesh")
 
 geo = node_in.geometry()
 check(len(geo.points()) == 5, "In built 5 points, got %d" % len(geo.points()))
@@ -128,6 +129,9 @@ check(wait(link, lambda: link.revision > revision), "mesh_delta arrives")
 check(wait(link, lambda: abs(node_in.geometry().points()[0].position()[1] - 17.0) < 1e-4),
       "the In SOP recooked from the delta (y=%.3f, expected 17)"
       % node_in.geometry().points()[0].position()[1])
+check(len(hou.undos.undoLabels()) == undo_steps,
+      "receiving a mesh and a stroke added nothing to the undo stack (%d steps added)"
+      % (len(hou.undos.undoLabels()) - undo_steps))
 
 # ---------------------------------------------------------------- Houdini -> Nomad
 box = container.createNode("box")
@@ -139,6 +143,9 @@ check(out_geo.findVertexAttrib(nodes.VERTEX_POINT) is not None,
 check(out_geo.findPrimAttrib(nodes.PRIM_SIZE) is not None, "the prim-size wrangle ran")
 check(len(node_out.geometry().points()) == len(out_geo.points()),
       "Out passes its input through unchanged")
+check(node_out.geometry().findVertexAttrib(nodes.VERTEX_POINT) is None
+      and node_out.geometry().findPrimAttrib(nodes.PRIM_SIZE) is None,
+      "and the send helpers stay out of the output")
 
 node_out.parm("meshname").set("Houdini Box")
 node_out.parm("applyxform").set(0)
@@ -268,10 +275,8 @@ check(image.GetInput("file").Get().path == cached,
       "and it points at the cached blob: %s" % image.GetInput("file").Get().path)
 
 # a second light must show up without anyone touching the node
-revision = lop.evalParm("revision")
 nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
             "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
-check(wait(link, lambda: lop.evalParm("revision") != revision), "the LOP's revision is bumped")
 check(wait(link, lambda: bool(UsdLux.DistantLight(lop.stage().GetPrimAtPath("/nomad/Rim")))),
       "the LOP recooked and the new light is on the stage")
 

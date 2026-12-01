@@ -210,6 +210,8 @@ class Connection:
             if len(buffer) < total:
                 break
             header = json.loads(bytes(buffer[8 : 8 + json_size]).decode("utf-8"))
+            if not isinstance(header, dict):  # PROTOCOL section 1: the header is an object
+                raise ValueError("Nomad packet header is not a JSON object")
             binary = bytes(buffer[8 + json_size : total])
             del buffer[:total]
             packets.append((header, binary))

@@ -71,16 +71,10 @@ check(abs(shader.GetInput("specular_weight").Get() - 1.0) < 1e-6,
       "reflectance 0.5 became specular_weight 1.0")
 check(abs(shader.GetInput("specular_roughness").Get() - 0.42) < 1e-6, "roughness transferred")
 
-# the compositing UsdPreviewSurface could not do: tint x vertex paint
 source, _name, _kind = shader.GetInput("base_color").GetConnectedSource()
-mix = UsdShade.Shader(source.GetPrim())
-check(mix.GetIdAttr().Get() == openpbr.MULTIPLY_COLOR,
-      "base_color is a multiply, not one source overriding the other")
-feeds = [UsdShade.Shader(mix.GetInput(name).GetConnectedSource()[0].GetPrim()).GetIdAttr().Get()
-         for name in ("in1", "in2")]
-check("ND_constant_color3" in feeds and openpbr.GEOMPROP_COLOR in feeds,
-      "the tint and the displayColor primvar are both multiplied in: %s" % feeds)
-paint = UsdShade.Shader(stage.GetPrimAtPath("/nomad/Materials/Skin/paint"))
+paint = UsdShade.Shader(source.GetPrim())
+check(paint.GetIdAttr().Get() == openpbr.GEOMPROP_COLOR,
+      "a painted mesh's base_color is its vertex paint, not paint x tint")
 check(paint.GetInput("geomprop").Get() == "displayColor", "the primvar name is right")
 
 # translucency defaults to true on every Nomad material: it must not scatter
@@ -220,15 +214,15 @@ check(image.GetInput("uaddressmode").Get() == "clamp"
 placed = UsdShade.Shader(image.GetInput("texcoord").GetConnectedSource()[0].GetPrim())
 check(placed.GetIdAttr().Get() == openpbr.ADD_UV, "the uv chain ends with the offset")
 offset = placed.GetInput("in2").Get()
-check(abs(offset[0] - 0.25) < 1e-6 and abs(offset[1] - 1.0) < 1e-6,
-      "the offset is v-flipped: (Tx, 1-Ty) = %s" % (offset,))
+check(abs(offset[0] - 2.25) < 1e-5 and abs(offset[1] - 1.0) < 1e-4,
+      "the translation follows Nomad's mapping in v-up space: %s" % (offset,))
 rotate = UsdShade.Shader(placed.GetInput("in1").GetConnectedSource()[0].GetPrim())
 check(rotate.GetIdAttr().Get() == openpbr.ROTATE_UV
-      and abs(rotate.GetInput("amount").Get() - 90.0) < 0.01,
-      "rotation in degrees")
+      and abs(rotate.GetInput("amount").Get() + 90.0) < 0.01,
+      "rotation in degrees, negated: Houdini's rotate2d turns by minus its amount")
 scale_node = UsdShade.Shader(rotate.GetInput("in").GetConnectedSource()[0].GetPrim())
 repeat = scale_node.GetInput("in2").Get()
-check(abs(repeat[0] - 4.0) < 1e-6 and abs(repeat[1] + 2.0) < 1e-6,
-      "the repeat reaches the chain, with v negated: %s" % (repeat,))
+check(abs(repeat[0] - 4.0) < 1e-6 and abs(repeat[1] - 2.0) < 1e-6,
+      "the repeat reaches the chain as (Sx, Sy): %s" % (repeat,))
 
 print("\nuv transform ok")

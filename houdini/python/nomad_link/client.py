@@ -5,8 +5,10 @@ The socket lives in transport.Connection's own thread; everything else runs on
 Houdini's main thread from an event loop callback, so SOP cooks only ever touch
 the decoded mesh cache -- never the network.
 """
+import hashlib
 import json
 import os
+import threading
 import time
 import uuid
 
@@ -22,6 +24,11 @@ CLIENT_NAME = "Houdini"
 # There is no need for a keepalive, so there is no reason to reintroduce one.
 PING_INTERVAL = 0.0
 PING_INTERVAL_RECEIVING = 0.0
+
+TRANSFER_TYPES = frozenset((
+    "mesh_full", "mesh_instance", "scene_batch", "group", "object_state", "object_delete",
+    "material", "light", "camera_object", "texture", "shading_config", "postprocess_config",
+))
 
 # honest hello: we receive geometry, object state and the scene objects that the
 # LOP side authors on a stage, and we send mesh_full. We do not advertise
@@ -135,7 +142,11 @@ class Client:
         self.last_author = 0.0    # how long the last rebuild took, to pace the next
         self.receiving = False
         self._expect_until = 0.0
-        self._deferred = []       # requests held until the transfer goes quiet
+        self._deferred = []       # requests held while a transfer we asked for arrives
+        self._transfer_asked = 0.0  # when we last sent request_scene / request_selection
+        self._published = 0       # the revision the reading nodes were last dirtied for
+        self._topologies = 0      # stamps each mesh_full: a delta never changes topology
+        self._search = None       # discovery running off the main thread: {"found": ...}
 
     # ------------------------------------------------------------- lifecycle
 
@@ -152,13 +163,26 @@ class Client:
 
     def connect(self, host="", port=DEFAULT_PORT):
         self.disconnect()
-        if not host:
-            self.message = "Searching for Nomad..."
-            found = transport.discover(port, timeout=2.0)
-            if not found:
-                self.message = "No Nomad answered the discovery broadcast"
-                return False
-            host, port = found
+        if host:
+            return self._open(host, port)
+        self.message = "Searching for Nomad..."
+        # the 2 s search runs on a thread so the UI stays live; hython has no UI, so it searches here
+        if not self._install_pump():
+            return self._found(transport.discover(int(port), timeout=2.0))
+        search = self._search = {}
+        threading.Thread(
+            target=lambda: search.update(found=transport.discover(int(port), timeout=2.0)),
+            name="Nomad Link discovery", daemon=True,
+        ).start()
+        return True
+
+    def _found(self, found):
+        if not found:
+            self.message = "No Nomad answered the discovery broadcast"
+            return False
+        return self._open(*found)
+
+    def _open(self, host, port):
         self.host, self.port = host, int(port)
         self.message = "Connecting to %s:%d..." % (self.host, self.port)
         self.connection.connect(
@@ -169,6 +193,7 @@ class Client:
         return True
 
     def disconnect(self):
+        self._search = None  # a search still running is answered into nothing
         self.connection.disconnect()
         self._remove_pump()
         self._dirty_at = 0.0
@@ -240,6 +265,8 @@ class Client:
     def request(self, kind, link_id=""):
         if kind in ("request_scene", "request_selection", "request_mesh"):
             self._expect_until = time.time() + self.EXPECT_WINDOW
+        if kind in ("request_scene", "request_selection"):
+            self._transfer_asked = time.time()
         header = {"type": kind, "request_id": uuid.uuid4().hex}
         if link_id:
             header["link_id"] = link_id
@@ -248,14 +275,18 @@ class Client:
     # ------------------------------------------------------------- main loop
 
     def _install_pump(self):
+        """Run pump() from Houdini's event loop. False where there is none (hython)."""
+        if self._callback is not None:
+            return True
         try:
             import hou
-            if not hou.isUIAvailable() or self._callback is not None:
-                return
+            if not hou.isUIAvailable():
+                return False
         except ImportError:
-            return
+            return False
         self._callback = self.pump
         hou.ui.addEventLoopCallback(self._callback)
+        return True
 
     def _remove_pump(self):
         if self._callback is None:
@@ -314,7 +345,13 @@ class Client:
         self.stats["pumps"] += 1
         self.stats["worst_gap"] = max(self.stats["worst_gap"], gap)
 
+        search = self._search
+        if search is not None and "found" in search:
+            self._search = None
+            self._found(search["found"])
+
         packets = self.connection.poll()
+        transfer = False  # any explicit transfer content in this pass (PROTOCOL section 6)
         for header, binary in packets:
             if self.verbose:
                 self.note(self.describe(header, binary))
@@ -323,6 +360,8 @@ class Client:
             self.stats["bytes"] += len(binary)
             self.stats["first"] = self.stats["first"] or self._last_message
             self.stats["last"] = self._last_message
+            transfer = transfer or (header.get("type") in TRANSFER_TYPES
+                                    and not header.get("live_sync"))
             try:
                 self._handle(header, binary)
             except Exception as exc:  # never let one bad packet kill the callback
@@ -339,22 +378,20 @@ class Client:
             self._last_ping = time.time()
             self.send({"type": "ping"})
         now = time.time()
-        if self.revision != before:
-            self._dirty_at = self._dirty_at or now  # first change of this burst
+        if packets or self.revision != before:
             self._quiet_since = now
-            self.receiving = True
-        elif packets:
-            self._quiet_since = now
+        if self.revision != self._published and not self._dirty_at:
+            if packets and not transfer:
+                self._publish()
+            else:
+                self._dirty_at = now
+                self.receiving = True
         quiet = now - getattr(self, "_quiet_since", now)
         if self._dirty_at and (quiet >= self._quiet_for()
                                or now - self._dirty_at > self._patience()):
-            self._dirty_at = 0.0
-            self.receiving = False
-            started = time.time()
-            self._dirty_nodes()
-            self.last_author = time.time() - started
+            self._publish()
         # the status field is cheap and does not dirty a cook, so it can keep up
-        self._flush_deferred(now, quiet)
+        self._flush_deferred(quiet)
         nodes = self._nodes()
         if nodes is not None:
             nodes.refresh_status()
@@ -367,16 +404,30 @@ class Client:
     def _touch(self):
         self.revision += 1
 
+    def _publish(self):
+        """Recook every node that reads the cache, for the revision it holds now."""
+        self._dirty_at = 0.0
+        self.receiving = False
+        self._published = self.revision
+        started = time.time()
+        self._dirty_nodes()
+        self.last_author = time.time() - started
+
     def _dirty_nodes(self):
         nodes = self._nodes()
         if nodes is not None:
-            nodes.refresh_inputs(self.revision)
+            nodes.refresh_inputs()
 
     # -------------------------------------------------------------- messages
 
     def _handle(self, header, binary):
         kind = header.get("type")
         if kind == "hello":
+            if header.get("protocol", PROTOCOL) != PROTOCOL:  # PROTOCOL section 11
+                self.disconnect()
+                self.message = "Nomad uses Link protocol %s, this bridge uses %d" % (
+                    header.get("protocol"), PROTOCOL)
+                return
             self.nomad_version = header.get("nomad_version", "?")
             self.peer_capabilities = set(header.get("capabilities", []))
             # name the host: connecting to the iPad when you meant the demo (or the
@@ -387,6 +438,8 @@ class Client:
                 _save_token(self.host, token)
         elif kind == "pairing_pending":
             self.message = "Waiting for approval in Nomad's Link menu"
+        elif kind == "ping":
+            self.send({"type": "pong"})  # PROTOCOL section 4
         elif kind == "error":
             self.message = "Nomad: %s" % header.get("message", "error")
             self.note(self.message)
@@ -399,6 +452,7 @@ class Client:
                     if key not in header and key in previous:
                         mesh[key] = previous[key]
             self._store(mesh)
+            self._share_geometry(mesh)
             if "material" in header:  # mesh_full carries the same block as `material`
                 self._store_material(header["mesh_id"], header["material"])
         elif kind == "mesh_instance":
@@ -527,17 +581,16 @@ class Client:
     # transfer has since answered by itself.
     DEFER_QUIET = 10.0
 
-    def _flush_deferred(self, now, quiet):
+    def _flush_deferred(self, quiet):
         if not self._deferred or not self.connected or self.receiving:
             return
-        if quiet < self.DEFER_QUIET:
+        if self._transfer_asked and quiet < self.DEFER_QUIET:
             return
-        while self._deferred:
-            header = self._deferred.pop(0)
+        self._transfer_asked = 0.0
+        deferred, self._deferred = self._deferred, []
+        for header in deferred:
             if self._still_needed(header):
                 self.send(header)
-                self._quiet_since = now  # one per window, so the reply lands first
-                return
 
     def _still_needed(self, header):
         """A deferred request the transfer has already satisfied is just noise."""
@@ -564,7 +617,8 @@ class Client:
         extension = os.path.splitext(name)[1].lower() or ".png"
         if extension not in (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".tga", ".webp"):
             extension = ".png"
-        path = os.path.join(texture_cache(), texture_id + extension)
+        digest =hashlib.sha1(str(texture_id).encode("utf-8")).hexdigest()
+        path = os.path.join(texture_cache(), digest + extension)
         if not os.path.exists(path):
             try:
                 with open(path, "wb") as handle:
@@ -600,6 +654,8 @@ class Client:
 
     def _store(self, mesh):
         mesh_id = mesh["mesh_id"]
+        self._topologies += 1
+        mesh["topology"] = self._topologies  # the In SOP rebuilds polygons only when it changes
         previous = self.meshes.get(mesh_id)
         if previous is None:
             self.order.append(mesh_id)
@@ -612,6 +668,19 @@ class Client:
         self._requested.discard(mesh_id)
         self._touch()
 
+    PLACEMENT =("parent_id", "child_index", "local_matrix", "world_matrix_parent")
+    OWN_FIELDS = ("mesh_id", "name", "visible", "locked", "world_matrix",
+                  "material_source") + PLACEMENT
+
+    @staticmethod
+    def _instance_of(source, own):
+        """A mesh sharing `source`'s geometry (its arrays, so deltas reach it too)."""
+        mesh = dict(source)
+        mesh.update(own)
+        if "material_source" not in own:
+            mesh["material_source"] = source.get("material_source") or source["mesh_id"]
+        return mesh
+
     def _instance(self, header):
         """Share an already-known geometry under a second mesh_id."""
         source = next(
@@ -621,22 +690,23 @@ class Client:
         if source is None:
             self._recover(header.get("mesh_id", ""))
             return
-        mesh = dict(source)
-        mesh.pop("visible", None)  # the shared geometry's flag is not this instance's
-        mesh["mesh_id"] = header.get("mesh_id", "")
-        # materials are keyed by mesh_id and Nomad sends one for the original, so
-        # remember where this instance's geometry came from
-        mesh["material_source"] = source.get("material_source") or source["mesh_id"]
-        mesh["name"] = header.get("name", source["name"])
-        mesh["visible"] = bool(header.get("visible", True))
-        mesh["locked"] = bool(header.get("locked", False))
-        mesh["world_matrix"] = list(header.get("world_matrix", convert.IDENTITY))
-        # an instance shares geometry, not placement: every transform field is its
-        # own. Copying the source's left each instance claiming its original's
-        # local_matrix while carrying its own world_matrix, so the two disagreed.
-        for key in ("parent_id", "child_index", "local_matrix", "world_matrix_parent"):
-            mesh[key] = header.get(key)
-        self._store(mesh)
+        own = {key: header.get(key) for key in self.PLACEMENT}
+        own.update(
+            mesh_id=header.get("mesh_id", ""),
+            name=header.get("name", source["name"]),
+            visible=bool(header.get("visible", True)),
+            locked=bool(header.get("locked", False)),
+            world_matrix=list(header.get("world_matrix", convert.IDENTITY)),
+        )
+        self._store(self._instance_of(source, own))
+
+    def _share_geometry(self, mesh):
+        """New geometry for a geometry_id replaces it for the whole group (PROTOCOL 8)."""
+        for other_id, other in list(self.meshes.items()):
+            if (other_id != mesh["mesh_id"] and other.get("geometry_id") == mesh["geometry_id"]
+                    and other.get("positions") is not mesh["positions"]):
+                own = {key: other[key] for key in self.OWN_FIELDS if key in other}
+                self.meshes[other_id] = self._instance_of(mesh, own)
 
     def _recover(self, mesh_id):
         if mesh_id and mesh_id not in self._requested:

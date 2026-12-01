@@ -20,6 +20,8 @@ import math
 
 from pxr import Gf, Sdf, UsdShade
 
+from . import convert
+
 SURFACE = "ND_open_pbr_surface_surfaceshader"
 MULTIPLY_COLOR = "ND_multiply_color3"
 GEOMPROP_COLOR = "ND_geompropvalue_color3"
@@ -133,37 +135,29 @@ ADDRESS = {"repeat": "periodic", "clamp": "clamp", "mirror": "mirror"}
 
 
 def _uv_transform(stage, path, name, channel, source):
-    """Nomad's per-channel uv offset/scale/rotation, in USD's v-up space.
-
-    Nomad applies T + Rz(-r).S.uv in its own v-down space. Flipping v (which we
-    do when authoring st) turns that into T' + Rz(r).S'.uv with T' = (Tx, 1-Ty)
-    and S' = (Sx, -Sy) -- the same algebra the Blender client uses.
-    """
-    offset = [float(v) for v in (channel.get("offset") or (0.0, 0.0))[:2]]
-    scale = [float(v) for v in (channel.get("scale") or (1.0, 1.0))[:2]]
-    rotation = float(channel.get("rotation", 0.0))
-    if offset == [0.0, 0.0] and scale == [1.0, 1.0] and rotation == 0.0:
+    """convert.uv_transform as MaterialX multiply, rotate2d (it turns by minus its amount), add."""
+    transform = convert.uv_transform(channel)
+    if transform is None:
         return source
+    translation, scale, rotation = transform
 
-    # the v flip makes the scale (Sx, -Sy), so it is always authored
     node = _shader(stage, path, name + "_uv_scale", MULTIPLY_UV)
     node.CreateInput("in1", Sdf.ValueTypeNames.Float2).ConnectToSource(
         source.ConnectableAPI(), "out")
-    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(scale[0], -scale[1]))
+    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*scale))
     node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
     result = node
     if rotation:
         node = _shader(stage, path, name + "_uv_rotate", ROTATE_UV)
         node.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(
             result.ConnectableAPI(), "out")
-        node.CreateInput("amount", Sdf.ValueTypeNames.Float).Set(math.degrees(rotation))
+        node.CreateInput("amount", Sdf.ValueTypeNames.Float).Set(-math.degrees(rotation))
         node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
         result = node
     node = _shader(stage, path, name + "_uv_offset", ADD_UV)
     node.CreateInput("in1", Sdf.ValueTypeNames.Float2).ConnectToSource(
         result.ConnectableAPI(), "out")
-    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(offset[0], 1.0 - offset[1]))
+    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*translation))
     node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
     return node
 
@@ -186,23 +180,23 @@ def _texture(stage, path, name, blob, colour, cache, channel=None):
 
 
 def _base_color(stage, path, shader, block, mesh, available):
-    """colour = material tint x vertex paint x texture, the way Nomad composites."""
+    """colour = (vertex paint, or the material colour on a mesh without it) x texture."""
     cache = {}
     sources = []
     tint = block.get("color")
     painted = mesh is not None and "color" in mesh
     textured = "color" in available
 
-    if tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not (painted or textured)):
-        constant = _shader(stage, path, "base_tint", "ND_constant_color3")
-        constant.CreateInput("value", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint[:3]))
-        constant.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        sources.append(constant)
     if painted:
         paint = _shader(stage, path, "paint", GEOMPROP_COLOR)
         paint.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set("displayColor")
         paint.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
         sources.append(paint)
+    elif tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not textured):
+        constant = _shader(stage, path, "base_tint", "ND_constant_color3")
+        constant.CreateInput("value", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint[:3]))
+        constant.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+        sources.append(constant)
     if textured:
         sources.append(_texture(stage, path, "color", available["color"], True, cache,
                                 (block.get("textures") or {}).get("color")))

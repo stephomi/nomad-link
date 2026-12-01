@@ -243,7 +243,7 @@ class DisplayCache(Cache):
         self.display = display
 
 
-env_cache = DisplayCache({"env_intensity": 2.5, "env_rotation": 1.5708,
+env_cache = DisplayCache({"env_intensity": 2.5, "env_rotation": 90.0,
                           "env_texture_id": "envtex", "background_blur": 0.4,
                           "shader_type": 1, "pp_bloom_enable": True})
 # the current protocol keys; exposure is a linear multiplier
@@ -261,7 +261,8 @@ check(dome.GetTextureFileAttr().Get().path.endswith("studio.hdr"),
 check(dome.GetTextureFormatAttr().Get() == "latlong", "latlong, as Nomad's environments are")
 rotation = UsdGeom.Xformable(dome.GetPrim()).GetOrderedXformOps()
 check(rotation and abs(rotation[0].Get() - 90.0) < 0.01,
-      "radians became degrees about Y: %s" % (rotation[0].Get() if rotation else None))
+      "the rotation is degrees about Y, as PROTOCOL 10.1 gives it: %s"
+      % (rotation[0].Get() if rotation else None))
 kept = dome.GetPrim().GetCustomDataByKey("nomad:environment")
 check(kept and "background_blur" in kept and "shader_type" not in kept,
       "the environment block is kept, postprocess settings are not")
@@ -299,5 +300,25 @@ off_stage = Usd.Stage.CreateInMemory()
 usd.author_scene(off_stage, disabled, material_style="preview")
 check(UsdGeom.Imageable(off_stage.GetPrimAtPath("/nomad/Environment")).GetVisibilityAttr().Get()
       == "invisible", "environment_enable False hides the dome")
+
+grouped =convert.decode_mesh(*convert.encode_mesh(
+    mesh_id="fg", geometry_id="fg", name="Groups", positions=numpy.zeros((5, 3), "f4"),
+    sizes=numpy.array([4, 3], "i4"), corners=numpy.array([0, 1, 2, 3, 1, 4, 2], "i4"),
+    face_group=numpy.array([0, 1], "i4"), face_group_names=("Group 1", "Group_1"),
+    face_hidden=numpy.array([0, 1], "i4"), ngon=True))
+group_stage = Usd.Stage.CreateInMemory()
+geom = usd.author_mesh(group_stage, "/Groups", grouped)
+subsets = UsdGeom.Subset.GetAllGeomSubsets(geom)
+check(sorted(list(s.GetIndicesAttr().Get()) for s in subsets) == [[0], [1]],
+      "two groups with one identifier keep a subset each: %s" % [s.GetPath() for s in subsets])
+check(list(geom.GetHoleIndicesAttr().Get()) == [1], "the hidden face is a hole")
+
+light_stage =Usd.Stage.CreateInMemory()
+usd.author_light(light_stage, "/Warm", {"light_type": "point", "color": [1.0, 0.0, 0.0],
+                                        "use_kelvin": True, "kelvin": 3000.0,
+                                        "world_matrix": list(convert.IDENTITY)})
+warm = UsdLux.SphereLight(light_stage.GetPrimAtPath("/Warm"))
+check(not warm.GetColorAttr().HasAuthoredValue() and warm.GetEnableColorTemperatureAttr().Get(),
+      "a kelvin light authors its temperature and no colour on top")
 
 print("\nenvironment ok")
