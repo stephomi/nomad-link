@@ -42,6 +42,14 @@ DISPLACEMENT = "ND_displacement_float"
 IMAGE_BY_TYPE = {"Color3f": (IMAGE_COLOR, Sdf.ValueTypeNames.Color3f),
                  "Float": (IMAGE_FLOAT, Sdf.ValueTypeNames.Float),
                  "Normal3f": (IMAGE_VECTOR, Sdf.ValueTypeNames.Float3)}
+MIX_COLOR = "ND_mix_color3"
+MIX_FLOAT = "ND_mix_float"
+IMAGE_RGBA = "ND_image_color4"
+RGB = "ND_convert_color4_color3"
+ALPHA = "ND_extract_color4"
+LAYER_BY_TYPE = {"Color3f": (MULTIPLY_COLOR, MIX_COLOR, Gf.Vec3f(1.0, 1.0, 1.0)),
+                 "Float": (MULTIPLY_FLOAT, MIX_FLOAT, 1.0)}
+TEXTURE_MULTIPLIES = ("color", "opacity")
 
 # Nomad's subsurface reads about twice as strong as OpenPBR's at the same weight,
 # from comparing a character against Nomad's own render. One constant, so it can be
@@ -95,8 +103,8 @@ def author(stage, path, block, textures, mesh=None, scale=1.0):
                  for name, channel in channels.items()
                  if textures.get(channel.get("texture_id"))}
 
-    base = _base_color(stage, path, shader, block, mesh, available)
-    _scalars(stage, path, shader, block, mesh, available)
+    base, alpha = _base_color(stage, path, shader, block, mesh, available)
+    _scalars(stage, path, shader, block, mesh, available, alpha)
     _normal(stage, path, shader, block, available)
     _transmission(shader, block)
     _subsurface(shader, block, base)
@@ -160,9 +168,10 @@ def _uv_transform(stage, path, name, channel, source):
     return node
 
 
-def _texture(stage, path, row, blob, cache, channel=None):
+def _texture(stage, path, row, blob, cache, channel=None, rgba=False):
     name = row.name
-    node_id, value_type = IMAGE_BY_TYPE[row.value_type]
+    node_id, value_type = ((IMAGE_RGBA, Sdf.ValueTypeNames.Color4f) if rgba
+                           else IMAGE_BY_TYPE[row.value_type])
     node = _shader(stage, path, name + "_texture", node_id)
     node.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(blob["path"])
     source = _uv_reader(stage, path, cache)
@@ -178,67 +187,138 @@ def _texture(stage, path, row, blob, cache, channel=None):
     return node
 
 
+def _feed(port, source):
+    if isinstance(source, UsdShade.Shader):
+        port.ConnectToSource(source.ConnectableAPI(), "out")
+    else:
+        port.Set(source)
+
+
+def _combine(stage, path, name, node_id, value_type, first, second, mix=None):
+    """first x second, or with `mix` a MaterialX mix: first x (1 - mix) + second x mix."""
+    node = _shader(stage, path, name, node_id)
+    _feed(node.CreateInput("in1" if mix is None else "bg", value_type), first)
+    _feed(node.CreateInput("in2" if mix is None else "fg", value_type), second)
+    if mix is not None:
+        node.CreateInput("mix", Sdf.ValueTypeNames.Float).Set(mix)
+    node.CreateOutput("out", value_type)
+    return node
+
+
+def _intensity(channel):
+    return max(0.0, min(1.0, float(channel.get("intensity", 1.0))))
+
+
+def _factor(factor, one):
+    """A texture factor in its channel's type: rgb on colour, one number elsewhere."""
+    if factor is None:
+        return one
+    values = [float(v) for v in factor] if isinstance(factor, (list, tuple)) else [float(factor)]
+    if isinstance(one, float):
+        return values[0]
+    return Gf.Vec3f(*[values[i % len(values)] for i in range(3)])
+
+
+def _layer(stage, path, row, sample, channel, paint):
+    """paint x mix(1, sample x f, w) on colour and opacity, else mix(paint, sample x f, w)."""
+    multiply, mix, one = LAYER_BY_TYPE[row.value_type]
+    value_type = IMAGE_BY_TYPE[row.value_type][1]
+    factor = _factor(channel.get("factor"), one)
+    if factor != one:
+        sample = _combine(stage, path, row.name + "_factor", multiply, value_type, sample, factor)
+    weight = _intensity(channel)
+    if row.name not in TEXTURE_MULTIPLIES:
+        if weight == 1.0:
+            return sample
+        base = paint()
+        return _combine(stage, path, row.name + "_intensity", mix, value_type,
+                        row.default if base is None else base, sample, weight)
+    if weight != 1.0:
+        sample = _combine(stage, path, row.name + "_intensity", mix, value_type, one, sample, weight)
+    base = paint()
+    if base is None or (not isinstance(base, UsdShade.Shader) and base == one):
+        return sample
+    return _combine(stage, path, row.name + "_layer", multiply, value_type, base, sample)
+
+
 def _base_color(stage, path, shader, block, mesh, available):
-    """colour = (vertex paint, or the material colour on a mesh without it) x texture."""
-    cache = {}
-    sources = []
+    """(colour, alpha): colour is the vertex paint or material colour x the texture layer."""
     row = convert.CHANNEL_BY_NAME["color"]
     tint = block.get(row.name)
-    painted = mesh is not None and row.key in mesh
     textured = row.name in available
 
-    if painted:
-        paint = _shader(stage, path, "paint", GEOMPROP_COLOR)
-        paint.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(row.primvar)
-        paint.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        sources.append(paint)
-    elif tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not textured):
-        constant = _shader(stage, path, "base_tint", "ND_constant_color3")
-        constant.CreateInput("value", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint[:3]))
-        constant.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        sources.append(constant)
-    if textured:
-        sources.append(_texture(stage, path, row, available[row.name], cache,
-                                block["textures"][row.name]))
-
-    if not sources:
-        return None
-    result = sources[0]
-    for index, node in enumerate(sources[1:]):
-        combine = _shader(stage, path, "base_mix%d" % index, MULTIPLY_COLOR)
-        combine.CreateInput("in1", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            result.ConnectableAPI(), "out")
-        combine.CreateInput("in2", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            node.ConnectableAPI(), "out")
-        combine.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        result = combine
-    shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).ConnectToSource(
-        result.ConnectableAPI(), "out")
-    return result
-
-
-def _scalars(stage, path, shader, block, mesh, available):
-    """Texture beats paint beats the material value, per the protocol."""
-    cache = {}
-    for row in SCALARS:
-        name = row.name
-        if name in available:
-            node = _texture(stage, path, row, available[name], cache, block["textures"][name])
-            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).ConnectToSource(
-                node.ConnectableAPI(), "out")
-        elif mesh is not None and row.key in mesh:
-            node = _shader(stage, path, name + "_paint", GEOMPROP_FLOAT)
+    def paint():
+        if mesh is not None and row.key in mesh:
+            node = _shader(stage, path, "paint", GEOMPROP_COLOR)
             node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(row.primvar)
-            node.CreateOutput("out", Sdf.ValueTypeNames.Float)
-            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).ConnectToSource(
-                node.ConnectableAPI(), "out")
-        elif name in block:
-            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).Set(float(block[name]))
+            node.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+            return node
+        if tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not textured):
+            node = _shader(stage, path, "base_tint", "ND_constant_color3")
+            node.CreateInput("value", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint[:3]))
+            node.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+            return node
+        return None
+
+    if not textured:
+        result, alpha = paint(), None
+    else:
+        channel = block["textures"][row.name]
+        blob = available[row.name]
+        rgba = bool(blob.get("alpha", True) and block.get("use_color_opacity_value", True))
+        image = _texture(stage, path, row, blob, {}, channel, rgba)
+        alpha = None
+        if rgba:
+            alpha = _shader(stage, path, "color_alpha", ALPHA)
+            alpha.CreateInput("in", Sdf.ValueTypeNames.Color4f).ConnectToSource(
+                image.ConnectableAPI(), "out")
+            alpha.CreateInput("index", Sdf.ValueTypeNames.Int).Set(3)
+            alpha.CreateOutput("out", Sdf.ValueTypeNames.Float)
+            if _intensity(channel) != 1.0:
+                alpha = _combine(stage, path, "color_alpha_intensity", MIX_FLOAT,
+                                 Sdf.ValueTypeNames.Float, 1.0, alpha, _intensity(channel))
+            rgb = _shader(stage, path, "color_rgb", RGB)
+            rgb.CreateInput("in", Sdf.ValueTypeNames.Color4f).ConnectToSource(
+                image.ConnectableAPI(), "out")
+            rgb.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+            image = rgb
+        result = _layer(stage, path, row, image, channel, paint)
+    if result is not None:
+        shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            result.ConnectableAPI(), "out")
+    return result, alpha
+
+
+def _scalars(stage, path, shader, block, mesh, available, alpha=None):
+    """Each scalar from its vertex paint or material value and its texture layer (PROTOCOL 10)."""
+    for row in SCALARS:
+
+        def paint(row=row):
+            if mesh is not None and row.key in mesh:
+                node = _shader(stage, path, row.name + "_paint", GEOMPROP_FLOAT)
+                node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(row.primvar)
+                node.CreateOutput("out", Sdf.ValueTypeNames.Float)
+                return node
+            return float(block[row.name]) if row.name in block else None
+
+        if row.name in available:
+            channel = block["textures"][row.name]
+            source = _layer(stage, path, row,
+                            _texture(stage, path, row, available[row.name], {}, channel),
+                            channel, paint)
+        else:
+            source = paint()
+        if row.name == "opacity" and alpha is not None:
+            plain = source is None or (not isinstance(source, UsdShade.Shader) and source == 1.0)
+            source = alpha if plain else _combine(
+                stage, path, "opacity_alpha", MULTIPLY_FLOAT, Sdf.ValueTypeNames.Float,
+                source, alpha)
+        if source is not None:
+            _feed(shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float), source)
     if "refraction_ior" in block:
         shader.CreateInput("specular_ior", Sdf.ValueTypeNames.Float).Set(float(block["refraction_ior"]))
 
     if "reflectance" in block:
-        # Nomad's 0.5 is the 4% F0 default, which is specular_weight 1.0
         weight = max(0.0, min(2.0, float(block["reflectance"]) * 2.0))
         shader.CreateInput("specular_weight", Sdf.ValueTypeNames.Float).Set(weight)
 
@@ -373,12 +453,8 @@ def _emission(stage, path, shader, block, available):
         return
     source = _texture(stage, path, row, available[row.name], {}, channel)
     if tint is not None and tint != Gf.Vec3f(1.0, 1.0, 1.0):
-        scaled = _shader(stage, path, "emissive_factor", MULTIPLY_COLOR)
-        scaled.CreateInput("in1", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            source.ConnectableAPI(), "out")
-        scaled.CreateInput("in2", Sdf.ValueTypeNames.Color3f).Set(tint)
-        scaled.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        source = scaled
+        source = _combine(stage, path, "emissive_factor", MULTIPLY_COLOR,
+                          Sdf.ValueTypeNames.Color3f, source, tint)
     shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).ConnectToSource(
         source.ConnectableAPI(), "out")
 

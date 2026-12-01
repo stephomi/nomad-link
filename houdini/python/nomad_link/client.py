@@ -95,6 +95,22 @@ def texture_folder():
     return texture_cache()
 
 
+def has_alpha(path):
+    """Whether an image file has an alpha channel; True when it cannot be read, so none is lost."""
+    try:
+        import OpenImageIO
+    except ImportError:
+        return True
+    image = OpenImageIO.ImageInput.open(path)
+    if image is None:
+        OpenImageIO.geterror()
+        return True
+    try:
+        return image.spec().alpha_channel >= 0
+    finally:
+        image.close()
+
+
 def _folder(path):
     if not os.path.isdir(path):
         try:
@@ -661,7 +677,7 @@ class Client:
             except OSError as exc:
                 self.note("could not cache texture %s: %s" % (name or texture_id, exc))
                 return
-        self.textures[texture_id] = {"name": name, "path": path}
+        self.textures[texture_id] = {"name": name, "path": path, "alpha": has_alpha(path)}
         self._requested_textures.discard(texture_id)
         self._touch()
 

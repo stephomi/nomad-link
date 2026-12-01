@@ -32,7 +32,9 @@ doc = nodedefs_exist()
 for node_id in (openpbr.SURFACE, openpbr.MULTIPLY_COLOR, openpbr.GEOMPROP_COLOR,
                 openpbr.GEOMPROP_FLOAT, openpbr.IMAGE_COLOR, openpbr.IMAGE_FLOAT,
                 openpbr.GEOMPROP_UV, "ND_constant_color3", openpbr.IMAGE_VECTOR,
-                openpbr.NORMAL_MAP, openpbr.SUBTRACT_FLOAT, openpbr.DISPLACEMENT):
+                openpbr.NORMAL_MAP, openpbr.SUBTRACT_FLOAT, openpbr.DISPLACEMENT,
+                openpbr.MIX_COLOR, openpbr.MIX_FLOAT, openpbr.IMAGE_RGBA, openpbr.RGB,
+                openpbr.ALPHA):
     check(doc.getNodeDef(node_id) is not None, "%s is a real nodedef" % node_id)
 
 surface_def = doc.getNodeDef(openpbr.SURFACE)
@@ -301,3 +303,76 @@ check(numpy.allclose(glow_surface.GetInput("emission_color").Get(), (0.2, 0.4, 0
       "with no emissive texture, the factor is the emission colour")
 
 print("\nnormal, emission and displacement ok")
+
+
+def layered(block, alpha=True, painted=True):
+    cache = Cache()
+    mesh = quad_and_tri(mesh_id="p1", name="Layered")
+    if not painted:
+        mesh.pop("color")
+    cache.add_mesh(mesh)
+    cache.materials["p1"] = block
+    for name in ("color", "roughness", "metalness", "opacity"):
+        cache.textures["t_" + name] = {"name": name + ".png", "alpha": alpha,
+                                       "path": "/tmp/nomad_tex/%s.png" % name}
+    layer_stage = Usd.Stage.CreateInMemory()
+    usd.author_scene(layer_stage, cache, material_style="openpbr")
+    return UsdShade.Shader(layer_stage.GetPrimAtPath("/nomad/Materials/Layered/OpenPBR"))
+
+
+def node_id(node):
+    return node.GetIdAttr().Get()
+
+
+surface = layered({"roughness": 0.35, "opacity": 0.9, "textures": {
+    "color": {"texture_id": "t_color", "factor": [1.0, 0.5, 0.25], "intensity": 0.5},
+    "roughness": {"texture_id": "t_roughness", "factor": 0.8, "intensity": 0.25},
+    "metalness": {"texture_id": "t_metalness"},
+    "opacity": {"texture_id": "t_opacity", "intensity": 0.5}}})
+
+colour = source_of(surface.GetInput("base_color"))
+check(node_id(colour) == openpbr.MULTIPLY_COLOR
+      and node_id(source_of(colour.GetInput("in1"))) == openpbr.GEOMPROP_COLOR,
+      "colour: the vertex paint times the texture layer")
+blend = source_of(colour.GetInput("in2"))
+check(node_id(blend) == openpbr.MIX_COLOR and blend.GetInput("mix").Get() == 0.5
+      and tuple(blend.GetInput("bg").Get()) == (1.0, 1.0, 1.0),
+      "the colour layer is mix(1, sample x f, intensity)")
+scaled = source_of(blend.GetInput("fg"))
+check(node_id(scaled) == openpbr.MULTIPLY_COLOR
+      and tuple(scaled.GetInput("in2").Get()) == (1.0, 0.5, 0.25)
+      and node_id(source_of(scaled.GetInput("in1"))) == openpbr.RGB,
+      "the colour sample times its rgb factor, read from the RGBA image")
+
+rough = source_of(surface.GetInput("specular_roughness"))
+check(node_id(rough) == openpbr.MIX_FLOAT and abs(rough.GetInput("bg").Get() - 0.35) < 1e-6
+      and rough.GetInput("mix").Get() == 0.25
+      and abs(source_of(rough.GetInput("fg")).GetInput("in2").Get() - 0.8) < 1e-6,
+      "roughness: mix(material value, sample x f, intensity)")
+check(node_id(source_of(surface.GetInput("base_metalness"))) == openpbr.IMAGE_FLOAT,
+      "metalness at factor 1 and intensity 1 is the texture alone")
+
+opacity = source_of(surface.GetInput("geometry_opacity"))
+alpha_layer = source_of(opacity.GetInput("in2"))
+check(node_id(opacity) == openpbr.MULTIPLY_FLOAT and node_id(alpha_layer) == openpbr.MIX_FLOAT
+      and alpha_layer.GetInput("mix").Get() == 0.5
+      and node_id(source_of(alpha_layer.GetInput("fg"))) == openpbr.ALPHA,
+      "opacity is multiplied by mix(1, colour alpha, colour intensity)")
+opacity_layer = source_of(opacity.GetInput("in1"))
+check(node_id(opacity_layer) == openpbr.MULTIPLY_FLOAT
+      and abs(opacity_layer.GetInput("in1").Get() - 0.9) < 1e-6
+      and node_id(source_of(opacity_layer.GetInput("in2"))) == openpbr.MIX_FLOAT,
+      "opacity: the material value times mix(1, sample, intensity)")
+
+plain = layered({"textures": {"color": {"texture_id": "t_color"}}}, alpha=False)
+check(node_id(source_of(source_of(plain.GetInput("base_color")).GetInput("in2")))
+      == openpbr.IMAGE_COLOR and not plain.GetInput("geometry_opacity"),
+      "an image with no alpha channel is read as rgb and leaves opacity alone")
+unused = layered({"use_color_opacity_value": False, "textures": {"color": {"texture_id": "t_color"}}})
+check(not unused.GetInput("geometry_opacity"),
+      "with use_color_opacity off the colour texture's alpha is not used")
+bare = layered({"textures": {"color": {"texture_id": "t_color"}}}, alpha=False, painted=False)
+check(node_id(source_of(bare.GetInput("base_color"))) == openpbr.IMAGE_COLOR,
+      "an unpainted white material is the colour texture alone")
+
+print("\nfactor and intensity ok")
