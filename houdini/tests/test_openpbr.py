@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 
-from nomad_link import openpbr, usd  # noqa: E402
+from nomad_link import convert, openpbr, usd  # noqa: E402
 from fixtures import Cache, quad_and_tri  # noqa: E402
 
 
@@ -36,7 +36,7 @@ for node_id in (openpbr.SURFACE, openpbr.MULTIPLY_COLOR, openpbr.GEOMPROP_COLOR,
 
 surface_def = doc.getNodeDef(openpbr.SURFACE)
 inputs = {i.getName() for i in surface_def.getInputs()}
-for _key, target in openpbr.SCALARS:
+for target in [row.openpbr for row in convert.CHANNELS if row.openpbr] + ["specular_ior"]:
     check(target in inputs, "OpenPBR has an input called %s" % target)
 for target in ("subsurface_weight", "subsurface_color", "subsurface_radius",
                "transmission_weight", "transmission_color", "transmission_depth",

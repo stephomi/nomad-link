@@ -8,19 +8,39 @@ counter-clockwise-front), hence the `reverse` flags below.
 Nothing in this module imports hou except the geometry builder, so the codecs
 can be unit tested outside Houdini.
 """
+import collections
 import math
 
 import numpy
 
 IDENTITY = [1.0 if i % 5 == 0 else 0.0 for i in range(16)]
 
-# point attributes carried both ways: houdini name -> (nomad channel, format)
-SCALAR_CHANNELS = (
-    ("rough", "roughness", "uint8_norm", 255.0),
-    ("metallic", "metalness", "uint8_norm", 255.0),
-    ("mask", "mask", "uint16_norm", 65535.0),
-    ("density", "density", "uint8_norm", 255.0),
+
+class Channel(collections.namedtuple("Channel", "name key attrib size default import_color fmt "
+                                                "primvar value_type preview openpbr")):
+    """A Nomad channel's name in the mesh, Houdini, the wire, USD and OpenPBR; None where absent."""
+    __slots__ = ()
+
+
+WIRE_FORMATS = {"uint8_norm": ("u1", 255.0), "uint16_norm": ("u2", 65535.0)}
+
+CHANNELS = (
+    Channel("color", "color", "Cd", 3, 1.0, True, "rgbm8",
+            "displayColor", "Color3f", "diffuseColor", "base_color"),
+    Channel("opacity", "alpha", "Alpha", 1, 1.0, True, "uint8_norm",
+            "displayOpacity", "Float", "opacity", "geometry_opacity"),
+    Channel("roughness", "rough", "rough", 1, 0.3, True, "uint8_norm",
+            "rough", "Float", "roughness", "specular_roughness"),
+    Channel("metalness", "metallic", "metallic", 1, 0.0, True, "uint8_norm",
+            "metallic", "Float", "metallic", "base_metalness"),
+    Channel("mask", "mask", "mask", 1, 1.0, False, "uint16_norm", "mask", "Float", None, None),
+    Channel("density", "density", "density", 1, 0.0, False, "uint8_norm", "density", "Float", None, None),
+    Channel("emissive", None, None, 3, None, False, None, None, "Color3f", "emissiveColor", "emission_color"),
+    Channel("normal", None, None, 3, None, False, None, None, "Normal3f", "normal", None),
+    Channel("occlusion", None, None, 1, None, False, None, None, "Float", "occlusion", None),
+    Channel("displacement", None, None, 1, None, False, None, None, "Float", "displacement", None),
 )
+CHANNEL_BY_NAME = {channel.name: channel for channel in CHANNELS}
 
 
 # ---------------------------------------------------------------- primitives
@@ -40,6 +60,22 @@ def encode_rgbm(rgb):
     m = numpy.clip(numpy.ceil(rgb.max(axis=1) * 255.0), 1.0, 255.0)
     scaled = rgb * (65025.0 / m)[:, None] + 0.5
     return numpy.concatenate((scaled, m[:, None] + 0.5), axis=1).astype("u1")
+
+
+def _decode_channel(channel, binary, offset, count):
+    """A channel's values off the wire as float32; rgbm8 colour comes back as (count, 3)."""
+    if channel.fmt == "rgbm8":
+        return decode_rgbm(binary, offset, count)
+    dtype, scale = WIRE_FORMATS[channel.fmt]
+    return _read(binary, offset, count, dtype).astype(numpy.float32) / scale
+
+
+def _encode_channel(channel, values):
+    """A channel's values in its wire format, as bytes."""
+    if channel.fmt == "rgbm8":
+        return encode_rgbm(values).tobytes()
+    dtype, scale = WIRE_FORMATS[channel.fmt]
+    return _pack_unit(values, scale, dtype).tobytes()
 
 
 def face_starts(sizes):
@@ -178,16 +214,10 @@ def decode_mesh(header, binary):
         mesh["texcoords"] = texcoords.reshape(-1, 2).copy()
         mesh["corner_uv"] = corner_uv
 
-    if "color_offset" in header:
-        mesh["color"] = decode_rgbm(binary, header["color_offset"], count)
-    if "opacity_offset" in header:
-        mesh["alpha"] = _read(binary, header["opacity_offset"], count, "u1").astype(numpy.float32) / 255.0
-    for houdini_name, channel, _fmt, scale in SCALAR_CHANNELS:
-        offset = header.get(channel + "_offset")
-        if offset is None:
-            continue
-        dtype = "u2" if scale > 255.0 else "u1"
-        mesh[houdini_name] = _read(binary, offset, count, dtype).astype(numpy.float32) / scale
+    for channel in CHANNELS:
+        offset = header.get(channel.name + "_offset") if channel.fmt else None
+        if offset is not None:
+            mesh[channel.key] = _decode_channel(channel, binary, offset, count)
 
     validate_topology(mesh)
 
@@ -239,17 +269,10 @@ def apply_delta(mesh, header, binary):
     if "position_offset" in header:
         updates.append(("positions", _read(
             binary, header["position_offset"], count * 3, "<f4").reshape(-1, 3)))
-    if "color_offset" in header:
-        updates.append(("color", decode_rgbm(binary, header["color_offset"], count)))
-    if "opacity_offset" in header:
-        updates.append(("alpha", _read(binary, header["opacity_offset"], count, "u1")
-                        .astype(numpy.float32) / 255.0))
-    for houdini_name, channel, _fmt, scale in SCALAR_CHANNELS:
-        offset = header.get(channel + "_offset")
+    for channel in CHANNELS:
+        offset = header.get(channel.name + "_offset") if channel.fmt else None
         if offset is not None:
-            dtype = "u2" if scale > 255.0 else "u1"
-            updates.append((houdini_name,
-                            _read(binary, offset, count, dtype).astype(numpy.float32) / scale))
+            updates.append((channel.key, _decode_channel(channel, binary, offset, count)))
     if any(key not in mesh for key, _values in updates):
         return False
     for key, values in updates:
@@ -341,23 +364,13 @@ def encode_mesh(*, mesh_id, geometry_id, name, positions, sizes, corners,
         header["texcoord_format"] = "float32x2"
         binary.extend(numpy.ascontiguousarray(texcoords, "<f4").tobytes())
 
-    color = point_attribs.get("color")
-    if color is not None:
-        header["color_offset"] = len(binary)
-        header["color_format"] = "rgbm8"
-        binary.extend(encode_rgbm(color).tobytes())
-    alpha = point_attribs.get("alpha")
-    if alpha is not None:
-        header["opacity_offset"] = len(binary)
-        header["opacity_format"] = "uint8_norm"
-        binary.extend(_pack_unit(alpha, 255.0, "u1").tobytes())
-    for houdini_name, channel, fmt, scale in SCALAR_CHANNELS:
-        values = point_attribs.get(houdini_name)
+    for channel in CHANNELS:
+        values = point_attribs.get(channel.key) if channel.fmt else None
         if values is None:
             continue
-        header[channel + "_offset"] = len(binary)
-        header[channel + "_format"] = fmt
-        binary.extend(_pack_unit(values, scale, "u2" if scale > 255.0 else "u1").tobytes())
+        header[channel.name + "_offset"] = len(binary)
+        header[channel.name + "_format"] = channel.fmt
+        binary.extend(_encode_channel(channel, values))
 
     if groups is not None:
         header["face_group_offset"] = len(binary)

@@ -27,10 +27,6 @@ ID_NAMESPACE = uuid.UUID("6f9c1f2a-0e3d-4f1b-9a77-1a2b3c4d5e6f")
 VERTEX_POINT = "nomad_vtxpt"
 PRIM_SIZE = "nomad_nvtx"
 
-CHANNELS = (("Cd", "color", 3, 1.0, True), ("Alpha", "alpha", 1, 1.0, True),
-            ("rough", "rough", 1, 0.3, True), ("metallic", "metallic", 1, 0.0, True),
-            ("mask", "mask", 1, 1.0, False), ("density", "density", 1, 0.0, False))
-
 _built = {}
 
 
@@ -178,10 +174,11 @@ def cook_in(sop):
     meshes = [m for m in meshes if m.get("visible", True)]
     if not meshes:
         return
-    channels = [channel for channel in CHANNELS
-                if (want_color or not channel[4]) and any(channel[1] in m for m in meshes)]
+    channels = [channel for channel in convert.CHANNELS
+                if channel.attrib and (want_color or not channel.import_color)
+                and any(channel.key in m for m in meshes)]
 
-    shape = (reverse, want_uv, want_groups, tuple(channel[0] for channel in channels),
+    shape = (reverse, want_uv, want_groups, tuple(channel.attrib for channel in channels),
              tuple((m["mesh_id"], m.get("topology"), m["name"]) for m in meshes))
     built = _built.get(sop.sessionId())
     if built is None or built[0] != shape:
@@ -250,9 +247,10 @@ def _build_shape(geo, meshes, reverse, want_uv, want_groups, channels):
     if want_uv and any("texcoords" in m for m in meshes):
         geo.addAttrib(hou.attribType.Vertex, "uv", (0.0, 0.0, 0.0))
         geo.setVertexFloatAttribValuesFromString("uv", _floats(numpy.concatenate(uvs)))
-    for attrib, _key, size, default, _paint in channels:
-        geo.addAttrib(hou.attribType.Point, attrib,
-                      tuple([default] * size) if size > 1 else default)
+    for channel in channels:
+        default = channel.default
+        geo.addAttrib(hou.attribType.Point, channel.attrib,
+                      tuple([default] * channel.size) if channel.size > 1 else default)
     if want_groups:
         _face_channel(geo, meshes, "face_group", "nomad_face_group", offset_ids=True)
     _face_channel(geo, meshes, "face_hidden", "nomad_face_hidden")
@@ -280,14 +278,15 @@ def _write_points(geo, meshes, world, scale, channels):
             points = convert.transform_points(points, mesh["world_matrix"])
         positions.append(points * scale)
     geo.setPointFloatAttribValuesFromString("P", _floats(numpy.concatenate(positions)))
-    for attrib, key, size, default, _paint in channels:
+    for channel in channels:
         blocks = []
         for mesh in meshes:
             count = len(mesh["positions"])
-            values = mesh.get(key)
-            blocks.append(numpy.full((count, size), default, numpy.float32) if values is None
-                          else numpy.asarray(values, numpy.float32).reshape(count, size))
-        geo.setPointFloatAttribValuesFromString(attrib, _floats(numpy.concatenate(blocks)))
+            values = mesh.get(channel.key)
+            blocks.append(numpy.full((count, channel.size), channel.default, numpy.float32)
+                          if values is None
+                          else numpy.asarray(values, numpy.float32).reshape(count, channel.size))
+        geo.setPointFloatAttribValuesFromString(channel.attrib, _floats(numpy.concatenate(blocks)))
 
 
 def _create_points(geo, positions):
@@ -444,11 +443,11 @@ def send_geometry(node, geo, request_id=""):
     point_attribs = {}
     if node.evalParm("sendcolor"):
         count = len(positions)
-        for attrib, key, size, _default, _paint in CHANNELS:
-            if geo.findPointAttrib(attrib) is None:
+        for channel in convert.CHANNELS:
+            if channel.attrib is None or geo.findPointAttrib(channel.attrib) is None:
                 continue
-            values = numpy.array(geo.pointFloatAttribValues(attrib), numpy.float32)
-            point_attribs[key] = values.reshape(count, size) if size > 1 else values
+            values = numpy.array(geo.pointFloatAttribValues(channel.attrib), numpy.float32)
+            point_attribs[channel.key] = values.reshape(count, channel.size) if channel.size > 1 else values
 
     group_names = ()
     face_group = _prim_ints(geo, "nomad_face_group")

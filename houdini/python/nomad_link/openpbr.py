@@ -66,24 +66,8 @@ MAPPING_NOTES = {
 
 # scalar Nomad value -> OpenPBR input. Vertex paint or a texture replaces these
 # (PROTOCOL.md section 10), colour is the only channel that multiplies.
-SCALARS = (
-    ("roughness", "specular_roughness"),
-    ("metalness", "base_metalness"),
-    ("opacity", "geometry_opacity"),
-    ("refraction_ior", "specular_ior"),
-)
-# nomad paint channel -> (mesh key, primvar, OpenPBR input)
-PAINT = {
-    "roughness": ("rough", "rough", "specular_roughness"),
-    "metalness": ("metallic", "metallic", "base_metalness"),
-    "opacity": ("alpha", "displayOpacity", "geometry_opacity"),
-}
-TEXTURE_INPUTS = {
-    "roughness": "specular_roughness",
-    "metalness": "base_metalness",
-    "opacity": "geometry_opacity",
-    "emissive": "emission_color",
-}
+SCALARS = tuple(row for row in convert.CHANNELS
+                if row.key and row.openpbr and row.value_type == "Float")
 
 
 def author(stage, path, block, textures, mesh=None):
@@ -183,13 +167,14 @@ def _base_color(stage, path, shader, block, mesh, available):
     """colour = (vertex paint, or the material colour on a mesh without it) x texture."""
     cache = {}
     sources = []
-    tint = block.get("color")
-    painted = mesh is not None and "color" in mesh
-    textured = "color" in available
+    row = convert.CHANNEL_BY_NAME["color"]
+    tint = block.get(row.name)
+    painted = mesh is not None and row.key in mesh
+    textured = row.name in available
 
     if painted:
         paint = _shader(stage, path, "paint", GEOMPROP_COLOR)
-        paint.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set("displayColor")
+        paint.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(row.primvar)
         paint.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
         sources.append(paint)
     elif tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not textured):
@@ -212,7 +197,7 @@ def _base_color(stage, path, shader, block, mesh, available):
             node.ConnectableAPI(), "out")
         combine.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
         result = combine
-    shader.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+    shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).ConnectToSource(
         result.ConnectableAPI(), "out")
     return result
 
@@ -220,21 +205,23 @@ def _base_color(stage, path, shader, block, mesh, available):
 def _scalars(stage, path, shader, block, mesh, available):
     """Texture beats paint beats the material value, per the protocol."""
     cache = {}
-    for nomad_key, target in SCALARS:
-        paint = PAINT.get(nomad_key)
-        if nomad_key in available:
-            node = _texture(stage, path, nomad_key, available[nomad_key], False, cache,
-                            (block.get("textures") or {}).get(nomad_key))
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).ConnectToSource(
+    for row in SCALARS:
+        name = row.name
+        if name in available:
+            node = _texture(stage, path, name, available[name], False, cache,
+                            (block.get("textures") or {}).get(name))
+            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).ConnectToSource(
                 node.ConnectableAPI(), "out")
-        elif paint and mesh is not None and paint[0] in mesh:
-            node = _shader(stage, path, nomad_key + "_paint", GEOMPROP_FLOAT)
-            node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(paint[1])
+        elif mesh is not None and row.key in mesh:
+            node = _shader(stage, path, name + "_paint", GEOMPROP_FLOAT)
+            node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(row.primvar)
             node.CreateOutput("out", Sdf.ValueTypeNames.Float)
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).ConnectToSource(
+            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).ConnectToSource(
                 node.ConnectableAPI(), "out")
-        elif nomad_key in block:
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).Set(float(block[nomad_key]))
+        elif name in block:
+            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).Set(float(block[name]))
+    if "refraction_ior" in block:
+        shader.CreateInput("specular_ior", Sdf.ValueTypeNames.Float).Set(float(block["refraction_ior"]))
 
     if "reflectance" in block:
         # Nomad's 0.5 is the 4% F0 default, which is specular_weight 1.0

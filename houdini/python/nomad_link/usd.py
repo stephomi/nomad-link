@@ -26,33 +26,11 @@ IDENTITY = convert.IDENTITY
 ROOT = "/nomad"
 MATERIALS = ROOT + "/Materials"
 
-# Nomad texture channel -> (UsdPreviewSurface input, value type, is colour)
-TEXTURE_INPUTS = {
-    "color": ("diffuseColor", Sdf.ValueTypeNames.Color3f, True),
-    "roughness": ("roughness", Sdf.ValueTypeNames.Float, False),
-    "metalness": ("metallic", Sdf.ValueTypeNames.Float, False),
-    "normal": ("normal", Sdf.ValueTypeNames.Normal3f, False),
-    "emissive": ("emissiveColor", Sdf.ValueTypeNames.Color3f, True),
-    "occlusion": ("occlusion", Sdf.ValueTypeNames.Float, False),
-    "opacity": ("opacity", Sdf.ValueTypeNames.Float, False),
-    "displacement": ("displacement", Sdf.ValueTypeNames.Float, False),
-}
-CHANNEL_SUFFIX = {"color": "rgb", "emissive": "rgb", "normal": "rgb"}
 WRAP = {"repeat": "repeat", "clamp": "clamp", "mirror": "mirror"}
 
 # Nomad paints per vertex, so a channel the user has painted must be read from a
 # primvar rather than taken from the material's single value:
-#   nomad channel -> (mesh key, primvar, reader id, value type, shader input)
-PAINT_CHANNELS = {
-    "color": ("color", "displayColor", "UsdPrimvarReader_float3",
-              Sdf.ValueTypeNames.Color3f, "diffuseColor"),
-    "opacity": ("alpha", "displayOpacity", "UsdPrimvarReader_float",
-                Sdf.ValueTypeNames.Float, "opacity"),
-    "roughness": ("rough", "rough", "UsdPrimvarReader_float",
-                  Sdf.ValueTypeNames.Float, "roughness"),
-    "metalness": ("metallic", "metallic", "UsdPrimvarReader_float",
-                  Sdf.ValueTypeNames.Float, "metallic"),
-}
+PAINT_CHANNELS = {row.name: row for row in convert.CHANNELS if row.key and row.preview}
 
 
 def _array(values, vt_type, dtype):
@@ -233,7 +211,7 @@ def material_keys(cache):
     """
     # a painted mesh needs a material even when Nomad sent no material block
     painted = {mesh_id for mesh_id, mesh in cache.meshes.items()
-               if any(spec[0] in mesh for spec in PAINT_CHANNELS.values())}
+               if any(row.key in mesh for row in PAINT_CHANNELS.values())}
     by_geometry = {}
     for mesh_id in cache.order:
         mesh = cache.meshes.get(mesh_id)
@@ -287,19 +265,12 @@ def author_mesh(stage, path, mesh, scale=1.0, matrix_values=None):
         primvar = api.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray,
                                     UsdGeom.Tokens.faceVarying)
         primvar.Set(_array(uvs, Vt.Vec2fArray, "f4"))
-    if "color" in mesh:
-        primvar = api.CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray,
-                                    UsdGeom.Tokens.vertex)
-        primvar.Set(_array(mesh["color"], Vt.Vec3fArray, "f4"))
-    if "alpha" in mesh:
-        primvar = api.CreatePrimvar("displayOpacity", Sdf.ValueTypeNames.FloatArray,
-                                    UsdGeom.Tokens.vertex)
-        primvar.Set(_array(mesh["alpha"], Vt.FloatArray, "f4"))
-    for key in ("rough", "metallic", "mask", "density"):
-        if key in mesh:
-            primvar = api.CreatePrimvar(key, Sdf.ValueTypeNames.FloatArray,
-                                        UsdGeom.Tokens.vertex)
-            primvar.Set(_array(mesh[key], Vt.FloatArray, "f4"))
+    for row in convert.CHANNELS:
+        if row.primvar and row.key in mesh:
+            colour = row.size == 3
+            primvar = api.CreatePrimvar(row.primvar, Sdf.ValueTypeNames.Color3fArray if colour
+                                        else Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
+            primvar.Set(_array(mesh[row.key], Vt.Vec3fArray if colour else Vt.FloatArray, "f4"))
 
     if "face_group" in mesh:
         author_face_groups(geom, mesh)
@@ -367,18 +338,16 @@ def author_material(stage, path, block, textures, mesh=None):
     textured = {name for name, channel in channels.items()
                 if textures.get(channel.get("texture_id"))}
     # likewise for vertex paint, which is what most Nomad sculpts actually carry
-    painted = {name for name, spec in PAINT_CHANNELS.items()
-               if name not in textured and mesh is not None and spec[0] in mesh}
+    painted = {name for name, row in PAINT_CHANNELS.items()
+               if name not in textured and mesh is not None and row.key in mesh}
     for name in painted:
         author_paint_reader(stage, path, shader, name)
 
-    colour = block.get("color")
-    if colour is not None and not {"color"} & (textured | painted):
-        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*colour[:3]))
-    for key, name in (("roughness", "roughness"), ("metalness", "metallic"),
-                      ("opacity", "opacity")):
-        if key in block and key not in textured and key not in painted:
-            shader.CreateInput(name, Sdf.ValueTypeNames.Float).Set(float(block[key]))
+    for name, row in PAINT_CHANNELS.items():
+        value = block.get(name)
+        if value is not None and name not in textured and name not in painted:
+            shader.CreateInput(row.preview, getattr(Sdf.ValueTypeNames, row.value_type)).Set(
+                Gf.Vec3f(*value[:3]) if row.size == 3 else float(value))
     if "refraction_ior" in block:
         shader.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(float(block["refraction_ior"]))
     if block.get("material_type") == "blending" or float(block.get("opacity", 1.0)) < 1.0:
@@ -404,25 +373,27 @@ def author_material(stage, path, block, textures, mesh=None):
 
 def author_paint_reader(stage, path, shader, name):
     """Read a painted channel off the mesh's primvar instead of a flat value."""
-    _key, primvar, reader_id, value_type, shader_input = PAINT_CHANNELS[name]
+    row = PAINT_CHANNELS[name]
+    value_type = getattr(Sdf.ValueTypeNames, row.value_type)
     node = UsdShade.Shader.Define(stage, "%s/%s_paint" % (path, Tf.MakeValidIdentifier(name)))
-    node.CreateIdAttr(reader_id)
-    node.CreateInput("varname", Sdf.ValueTypeNames.Token).Set(primvar)
+    node.CreateIdAttr("UsdPrimvarReader_float3" if row.size == 3 else "UsdPrimvarReader_float")
+    node.CreateInput("varname", Sdf.ValueTypeNames.Token).Set(row.primvar)
     node.CreateOutput("result", value_type)
-    shader.CreateInput(shader_input, value_type).ConnectToSource(node.ConnectableAPI(), "result")
+    shader.CreateInput(row.preview, value_type).ConnectToSource(node.ConnectableAPI(), "result")
     return node
 
 
 def author_texture(stage, path, shader, reader, name, channel, textures):
-    target = TEXTURE_INPUTS.get(name)
+    row = convert.CHANNEL_BY_NAME.get(name)
     texture_id = channel.get("texture_id")
-    if target is None or not texture_id:
+    if row is None or row.preview is None or not texture_id:
         return
     blob = textures.get(texture_id)
     if blob is None:
         return  # not arrived yet; the client has asked for it and we recook on arrival
 
-    input_name, value_type, is_colour = target
+    input_name, value_type = row.preview, getattr(Sdf.ValueTypeNames, row.value_type)
+    is_colour = row.value_type == "Color3f"
     node = UsdShade.Shader.Define(stage, "%s/%s_texture" % (path, Tf.MakeValidIdentifier(name)))
     node.CreateIdAttr("UsdUVTexture")
     node.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(blob["path"])
@@ -458,7 +429,7 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
     node.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
         source.ConnectableAPI(), "result")
 
-    suffix = CHANNEL_SUFFIX.get(name, "r")
+    suffix = "rgb" if row.size == 3 else "r"
     node.CreateOutput(suffix, value_type)
     shader.CreateInput(input_name, value_type).ConnectToSource(node.ConnectableAPI(), suffix)
 
