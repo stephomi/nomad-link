@@ -617,7 +617,7 @@ class Client:
         extension = os.path.splitext(name)[1].lower() or ".png"
         if extension not in (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".tga", ".webp"):
             extension = ".png"
-        digest =hashlib.sha1(str(texture_id).encode("utf-8")).hexdigest()
+        digest = hashlib.sha1(str(texture_id).encode("utf-8")).hexdigest()
         path = os.path.join(texture_cache(), digest + extension)
         if not os.path.exists(path):
             try:
@@ -668,7 +668,7 @@ class Client:
         self._requested.discard(mesh_id)
         self._touch()
 
-    PLACEMENT =("parent_id", "child_index", "local_matrix", "world_matrix_parent")
+    PLACEMENT = ("parent_id", "child_index", "local_matrix", "world_matrix_parent")
     OWN_FIELDS = ("mesh_id", "name", "visible", "locked", "world_matrix",
                   "material_source") + PLACEMENT
 

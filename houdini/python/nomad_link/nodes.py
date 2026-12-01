@@ -27,7 +27,7 @@ ID_NAMESPACE = uuid.UUID("6f9c1f2a-0e3d-4f1b-9a77-1a2b3c4d5e6f")
 VERTEX_POINT = "nomad_vtxpt"
 PRIM_SIZE = "nomad_nvtx"
 
-CHANNELS =(("Cd", "color", 3, 1.0, True), ("Alpha", "alpha", 1, 1.0, True),
+CHANNELS = (("Cd", "color", 3, 1.0, True), ("Alpha", "alpha", 1, 1.0, True),
             ("rough", "rough", 1, 0.3, True), ("metallic", "metallic", 1, 0.0, True),
             ("mask", "mask", 1, 1.0, False), ("density", "density", 1, 0.0, False))
 

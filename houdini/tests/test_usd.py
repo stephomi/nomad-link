@@ -301,7 +301,7 @@ usd.author_scene(off_stage, disabled, material_style="preview")
 check(UsdGeom.Imageable(off_stage.GetPrimAtPath("/nomad/Environment")).GetVisibilityAttr().Get()
       == "invisible", "environment_enable False hides the dome")
 
-grouped =convert.decode_mesh(*convert.encode_mesh(
+grouped = convert.decode_mesh(*convert.encode_mesh(
     mesh_id="fg", geometry_id="fg", name="Groups", positions=numpy.zeros((5, 3), "f4"),
     sizes=numpy.array([4, 3], "i4"), corners=numpy.array([0, 1, 2, 3, 1, 4, 2], "i4"),
     face_group=numpy.array([0, 1], "i4"), face_group_names=("Group 1", "Group_1"),
@@ -313,7 +313,7 @@ check(sorted(list(s.GetIndicesAttr().Get()) for s in subsets) == [[0], [1]],
       "two groups with one identifier keep a subset each: %s" % [s.GetPath() for s in subsets])
 check(list(geom.GetHoleIndicesAttr().Get()) == [1], "the hidden face is a hole")
 
-light_stage =Usd.Stage.CreateInMemory()
+light_stage = Usd.Stage.CreateInMemory()
 usd.author_light(light_stage, "/Warm", {"light_type": "point", "color": [1.0, 0.0, 0.0],
                                         "use_kelvin": True, "kelvin": 3000.0,
                                         "world_matrix": list(convert.IDENTITY)})

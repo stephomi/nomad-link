@@ -434,7 +434,7 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
     factor = channel.get("factor")
     if name == "normal":
         # tangent normal to [-1, 1] (scale 2, bias -1); factor is x/y strength, neg_y flips green
-        strength =float(factor[0] if isinstance(factor, (list, tuple)) else factor) \
+        strength = float(factor[0] if isinstance(factor, (list, tuple)) else factor) \
             if factor is not None else 1.0
         flip = -1.0 if channel.get("neg_y") else 1.0
         node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(

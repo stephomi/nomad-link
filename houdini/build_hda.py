@@ -235,7 +235,7 @@ def build_out(container):
     out = subnet.createNode("null", "OUT")
     out.setInput(0, prim_sizes)
     # input 0 passes through untouched; input 1, the converted branch, is read only when sending
-    send =subnet.createNode("python", "send")
+    send = subnet.createNode("python", "send")  # python: no shipped node sends over Nomad's Link socket
     send.parm("python").set("import nomad_link\nnomad_link.cook_out(hou.pwd())\n")
     send.setInput(0, indirect)
     send.setInput(1, out)
