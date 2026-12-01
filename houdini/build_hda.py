@@ -16,6 +16,7 @@ import hou
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HDA_FILE = os.path.join(HERE, "otls", "nomad_link.hda")
+ICON_FILE = os.path.join(HERE, "icons", "nomad_link.svg")
 
 PY = hou.scriptLanguage.Python
 
@@ -281,6 +282,9 @@ def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_i
     if editable:
         definition.addSection("EditableNodes", editable)
         definition.addSection("DiveTarget", editable)
+    with open(ICON_FILE) as handle:
+        definition.addSection("IconSVG", handle.read())
+    definition.setIcon("opdef:.?IconSVG")
     asset.allowEditingOfContents()
     link_parms(asset.node(inner), linked)
     definition.updateFromNode(asset)
