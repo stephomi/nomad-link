@@ -36,7 +36,7 @@ CHANNELS = (
     Channel("mask", "mask", "mask", 1, 1.0, False, "uint16_norm", "mask", "Float", None, None),
     Channel("density", "density", "density", 1, 0.0, False, "uint8_norm", "density", "Float", None, None),
     Channel("emissive", None, None, 3, None, False, None, None, "Color3f", "emissiveColor", "emission_color"),
-    Channel("normal", None, None, 3, None, False, None, None, "Normal3f", "normal", None),
+    Channel("normal", None, None, 3, None, False, None, None, "Normal3f", "normal", "geometry_normal"),
     Channel("occlusion", None, None, 1, None, False, None, None, "Float", "occlusion", None),
     Channel("displacement", None, None, 1, None, False, None, None, "Float", "displacement", None),
 )
@@ -292,6 +292,21 @@ def uv_transform(channel):
     translation = (offset[0] + math.sin(rotation) * scale[1],
                    1.0 - offset[1] - math.cos(rotation) * scale[1])
     return translation, (scale[0], scale[1]), rotation
+
+
+def normal_scale(channel):
+    """A normal channel's (x, y) strength; neg_y makes y negative, flipping the green axis."""
+    factor = channel.get("factor")
+    if factor is None:
+        factor = 1.0
+    strength = float(factor[0] if isinstance(factor, (list, tuple)) else factor)
+    return strength, -strength if channel.get("neg_y") else strength
+
+
+def displacement(channel, scale=1.0):
+    """A displacement channel's (mid, height): a vertex moves (sample - mid) x height."""
+    factor = channel.get("factor")
+    return float(channel.get("mid", 0.5)), (1.0 if factor is None else float(factor)) * scale
 
 
 # ------------------------------------------------------------------- encoding

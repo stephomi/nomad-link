@@ -35,6 +35,13 @@ MULTIPLY_UV = "ND_multiply_vector2"
 ROTATE_UV = "ND_rotate2d_vector2"
 ADD_UV = "ND_add_vector2"
 EXTRACT = "ND_extract_color3"
+IMAGE_VECTOR = "ND_image_vector3"
+NORMAL_MAP = "ND_normalmap_vector2"
+SUBTRACT_FLOAT = "ND_subtract_float"
+DISPLACEMENT = "ND_displacement_float"
+IMAGE_BY_TYPE = {"Color3f": (IMAGE_COLOR, Sdf.ValueTypeNames.Color3f),
+                 "Float": (IMAGE_FLOAT, Sdf.ValueTypeNames.Float),
+                 "Normal3f": (IMAGE_VECTOR, Sdf.ValueTypeNames.Float3)}
 
 # Nomad's subsurface reads about twice as strong as OpenPBR's at the same weight,
 # from comparing a character against Nomad's own render. One constant, so it can be
@@ -62,6 +69,11 @@ MAPPING_NOTES = {
     "subsurface_color": "Nomad's is a bleed-through tint, OpenPBR's is the scattering "
                         "albedo: the tint goes to subsurface_radius_scale and the albedo "
                         "follows base_color",
+    "occlusion": "no OpenPBR input, and Karma computes occlusion as it renders, so the "
+                 "texture is left out",
+    "displacement": "height = factor x the import scale, and Karma scales it with the "
+                    "object's transform, as Nomad does for object units; world units "
+                    "(world: true) get the same, exact only on an unscaled object",
 }
 
 # scalar Nomad value -> OpenPBR input. Vertex paint or a texture replaces these
@@ -70,7 +82,7 @@ SCALARS = tuple(row for row in convert.CHANNELS
                 if row.key and row.openpbr and row.value_type == "Float")
 
 
-def author(stage, path, block, textures, mesh=None):
+def author(stage, path, block, textures, mesh=None, scale=1.0):
     """Author an OpenPBR material at `path`. Returns the UsdShade.Material."""
     material = UsdShade.Material.Define(stage, path)
     shader = UsdShade.Shader.Define(stage, path + "/OpenPBR")
@@ -85,11 +97,13 @@ def author(stage, path, block, textures, mesh=None):
 
     base = _base_color(stage, path, shader, block, mesh, available)
     _scalars(stage, path, shader, block, mesh, available)
+    _normal(stage, path, shader, block, available)
     _transmission(shader, block)
     _subsurface(shader, block, base)
     if block.get("material_type") == "additive":
         _additive(stage, path, shader, block, base)
-    _emission(shader, block)
+    _emission(stage, path, shader, block, available)
+    _displacement(stage, path, material, block, available, scale)
 
     kept = {key: value for key, value in block.items()
             if key in ("material_type", "refraction_interior_roughness", "shadow_color",
@@ -146,8 +160,10 @@ def _uv_transform(stage, path, name, channel, source):
     return node
 
 
-def _texture(stage, path, name, blob, colour, cache, channel=None):
-    node = _shader(stage, path, name + "_texture", IMAGE_COLOR if colour else IMAGE_FLOAT)
+def _texture(stage, path, row, blob, cache, channel=None):
+    name = row.name
+    node_id, value_type = IMAGE_BY_TYPE[row.value_type]
+    node = _shader(stage, path, name + "_texture", node_id)
     node.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(blob["path"])
     source = _uv_reader(stage, path, cache)
     if channel:
@@ -158,8 +174,7 @@ def _texture(stage, path, name, blob, colour, cache, channel=None):
             ADDRESS.get(channel.get("wrap_t"), "periodic"))
     node.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(
         source.ConnectableAPI(), "out")
-    node.CreateOutput("out", Sdf.ValueTypeNames.Color3f if colour
-                      else Sdf.ValueTypeNames.Float)
+    node.CreateOutput("out", value_type)
     return node
 
 
@@ -183,8 +198,8 @@ def _base_color(stage, path, shader, block, mesh, available):
         constant.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
         sources.append(constant)
     if textured:
-        sources.append(_texture(stage, path, "color", available["color"], True, cache,
-                                (block.get("textures") or {}).get("color")))
+        sources.append(_texture(stage, path, row, available[row.name], cache,
+                                block["textures"][row.name]))
 
     if not sources:
         return None
@@ -208,8 +223,7 @@ def _scalars(stage, path, shader, block, mesh, available):
     for row in SCALARS:
         name = row.name
         if name in available:
-            node = _texture(stage, path, name, available[name], False, cache,
-                            (block.get("textures") or {}).get(name))
+            node = _texture(stage, path, row, available[name], cache, block["textures"][name])
             shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float).ConnectToSource(
                 node.ConnectableAPI(), "out")
         elif mesh is not None and row.key in mesh:
@@ -227,6 +241,21 @@ def _scalars(stage, path, shader, block, mesh, available):
         # Nomad's 0.5 is the 4% F0 default, which is specular_weight 1.0
         weight = max(0.0, min(2.0, float(block["reflectance"]) * 2.0))
         shader.CreateInput("specular_weight", Sdf.ValueTypeNames.Float).Set(weight)
+
+
+def _normal(stage, path, shader, block, available):
+    """A tangent-space normal texture through MaterialX normalmap into geometry_normal."""
+    row = convert.CHANNEL_BY_NAME["normal"]
+    if row.name not in available:
+        return
+    channel = block["textures"][row.name]
+    image = _texture(stage, path, row, available[row.name], {}, channel)
+    node = _shader(stage, path, "normal_map", NORMAL_MAP)
+    node.CreateInput("in", Sdf.ValueTypeNames.Float3).ConnectToSource(image.ConnectableAPI(), "out")
+    node.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*convert.normal_scale(channel)))
+    node.CreateOutput("out", Sdf.ValueTypeNames.Float3)
+    shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Float3).ConnectToSource(
+        node.ConnectableAPI(), "out")
 
 
 def _transmission(shader, block):
@@ -328,12 +357,48 @@ def _additive(stage, path, shader, block, base):
         source.ConnectableAPI(), "out")
 
 
-def _emission(shader, block):
-    channel = (block.get("textures") or {}).get("emissive") or {}
+def _emission(stage, path, shader, block, available):
+    """Emission colour is the emissive texture times its factor; its strength is the luminance."""
+    row = convert.CHANNEL_BY_NAME["emissive"]
+    channel = (block.get("textures") or {}).get(row.name) or {}
     strength = float(channel.get("strength", 0.0))
-    if strength > 0.0:
-        shader.CreateInput("emission_luminance", Sdf.ValueTypeNames.Float).Set(strength)
-        factor = channel.get("factor")
-        if isinstance(factor, (list, tuple)):
-            shader.CreateInput("emission_color", Sdf.ValueTypeNames.Color3f).Set(
-                Gf.Vec3f(*[float(f) for f in factor[:3]]))
+    if strength <= 0.0:
+        return
+    shader.CreateInput("emission_luminance", Sdf.ValueTypeNames.Float).Set(strength)
+    factor = channel.get("factor")
+    tint = Gf.Vec3f(*[float(f) for f in factor[:3]]) if isinstance(factor, (list, tuple)) else None
+    if row.name not in available:
+        if tint is not None:
+            shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).Set(tint)
+        return
+    source = _texture(stage, path, row, available[row.name], {}, channel)
+    if tint is not None and tint != Gf.Vec3f(1.0, 1.0, 1.0):
+        scaled = _shader(stage, path, "emissive_factor", MULTIPLY_COLOR)
+        scaled.CreateInput("in1", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            source.ConnectableAPI(), "out")
+        scaled.CreateInput("in2", Sdf.ValueTypeNames.Color3f).Set(tint)
+        scaled.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+        source = scaled
+    shader.CreateInput(row.openpbr, Sdf.ValueTypeNames.Color3f).ConnectToSource(
+        source.ConnectableAPI(), "out")
+
+
+def _displacement(stage, path, material, block, available, scale):
+    """(sample - mid) x height along the normal, on the material's mtlx displacement output."""
+    row = convert.CHANNEL_BY_NAME["displacement"]
+    if row.name not in available:
+        return
+    channel = block["textures"][row.name]
+    mid, height = convert.displacement(channel, scale)
+    image = _texture(stage, path, row, available[row.name], {}, channel)
+    centred = _shader(stage, path, "displacement_centred", SUBTRACT_FLOAT)
+    centred.CreateInput("in1", Sdf.ValueTypeNames.Float).ConnectToSource(
+        image.ConnectableAPI(), "out")
+    centred.CreateInput("in2", Sdf.ValueTypeNames.Float).Set(mid)
+    centred.CreateOutput("out", Sdf.ValueTypeNames.Float)
+    node = _shader(stage, path, "Displacement", DISPLACEMENT)
+    node.CreateInput("displacement", Sdf.ValueTypeNames.Float).ConnectToSource(
+        centred.ConnectableAPI(), "out")
+    node.CreateInput("scale", Sdf.ValueTypeNames.Float).Set(height)
+    node.CreateOutput("out", Sdf.ValueTypeNames.Token)
+    material.CreateDisplacementOutput("mtlx").ConnectToSource(node.ConnectableAPI(), "out")

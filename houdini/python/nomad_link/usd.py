@@ -92,7 +92,7 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
             path = unique_child(MATERIALS, name, material_names)
             builder = openpbr.author if material_style == "openpbr" else author_material
             try:
-                materials[key] = builder(stage, path, block, cache.textures, mesh)
+                materials[key] = builder(stage, path, block, cache.textures, mesh, scale=scale)
             except Exception as exc:
                 problems.append("material %s: %s" % (name, exc))
                 continue
@@ -326,7 +326,7 @@ def scaled_matrix(values, scale):
 
 # ------------------------------------------------------------------- material
 
-def author_material(stage, path, block, textures, mesh=None):
+def author_material(stage, path, block, textures, mesh=None, scale=1.0):
     material = UsdShade.Material.Define(stage, path)
     shader = UsdShade.Shader.Define(stage, path + "/Preview")
     shader.CreateIdAttr("UsdPreviewSurface")
@@ -360,7 +360,7 @@ def author_material(stage, path, block, textures, mesh=None):
         reader.CreateIdAttr("UsdPrimvarReader_float2")
         reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
         for name, channel in channels.items():
-            author_texture(stage, path, shader, reader, name, channel, textures)
+            author_texture(stage, path, shader, reader, name, channel, textures, scale)
 
     # Nomad extras UsdPreviewSurface cannot express, kept so nothing is silently lost
     extras = {key: value for key, value in block.items()
@@ -383,7 +383,7 @@ def author_paint_reader(stage, path, shader, name):
     return node
 
 
-def author_texture(stage, path, shader, reader, name, channel, textures):
+def author_texture(stage, path, shader, reader, name, channel, textures, scale=1.0):
     row = convert.CHANNEL_BY_NAME.get(name)
     texture_id = channel.get("texture_id")
     if row is None or row.preview is None or not texture_id:
@@ -405,22 +405,19 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
     factor = channel.get("factor")
     if name == "normal":
         # tangent normal to [-1, 1] (scale 2, bias -1); factor is x/y strength, neg_y flips green
-        strength = float(factor[0] if isinstance(factor, (list, tuple)) else factor) \
-            if factor is not None else 1.0
-        flip = -1.0 if channel.get("neg_y") else 1.0
+        x, y = convert.normal_scale(channel)
+        node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2.0 * x, 2.0 * y, 2.0, 1.0))
+        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(-x, -y, -1.0, 0.0))
+    elif name == "displacement":
+        mid, height = convert.displacement(channel, scale)
         node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(2.0 * strength, 2.0 * strength * flip, 2.0, 1.0))
-        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
-            Gf.Vec4f(-strength, -strength * flip, -1.0, 0.0))
+            Gf.Vec4f(height, height, height, 1.0))
+        bias = -mid * height
+        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(bias, bias, bias, 0.0))
     elif factor is not None:
         values = [float(f) for f in factor] if isinstance(factor, (list, tuple)) else [float(factor)] * 3
         node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
             Gf.Vec4f(values[0], values[1 % len(values)], values[2 % len(values)], 1.0))
-
-    if name == "displacement":
-        height = float(factor) if factor is not None else 1.0
-        bias = -float(channel.get("mid", 0.5)) * height
-        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(bias, bias, bias, 0.0))
 
     source = reader
     transform = uv_transform(stage, path, name, channel, reader)

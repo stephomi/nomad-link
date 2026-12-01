@@ -31,7 +31,8 @@ def nodedefs_exist():
 doc = nodedefs_exist()
 for node_id in (openpbr.SURFACE, openpbr.MULTIPLY_COLOR, openpbr.GEOMPROP_COLOR,
                 openpbr.GEOMPROP_FLOAT, openpbr.IMAGE_COLOR, openpbr.IMAGE_FLOAT,
-                openpbr.GEOMPROP_UV, "ND_constant_color3"):
+                openpbr.GEOMPROP_UV, "ND_constant_color3", openpbr.IMAGE_VECTOR,
+                openpbr.NORMAL_MAP, openpbr.SUBTRACT_FLOAT, openpbr.DISPLACEMENT):
     check(doc.getNodeDef(node_id) is not None, "%s is a real nodedef" % node_id)
 
 surface_def = doc.getNodeDef(openpbr.SURFACE)
@@ -226,3 +227,77 @@ check(abs(repeat[0] - 4.0) < 1e-6 and abs(repeat[1] - 2.0) < 1e-6,
       "the repeat reaches the chain as (Sx, Sy): %s" % (repeat,))
 
 print("\nuv transform ok")
+
+
+def source_of(port):
+    return UsdShade.Shader(port.GetConnectedSource()[0].GetPrim())
+
+
+lit = Cache()
+lit.add_mesh(quad_and_tri(mesh_id="l1", name="Lit"))
+lit.materials["l1"] = {"textures": {
+    "normal": {"texture_id": "ntex", "factor": 0.5, "neg_y": True},
+    "emissive": {"texture_id": "etex", "factor": [1.0, 0.5, 0.25], "strength": 3.0},
+    "occlusion": {"texture_id": "otex"},
+    "displacement": {"texture_id": "dtex", "factor": 0.02, "mid": 0.4}}}
+for texture_id in ("ntex", "etex", "otex", "dtex"):
+    lit.textures[texture_id] = {"name": texture_id + ".png",
+                                "path": "/tmp/nomad_tex/%s.png" % texture_id}
+lit_stage = Usd.Stage.CreateInMemory()
+usd.author_scene(lit_stage, lit, scale=2.0, material_style="openpbr")
+lit_path = "/nomad/Materials/Lit"
+surface = UsdShade.Shader(lit_stage.GetPrimAtPath(lit_path + "/OpenPBR"))
+
+normal_map = source_of(surface.GetInput("geometry_normal"))
+check(normal_map.GetIdAttr().Get() == openpbr.NORMAL_MAP,
+      "geometry_normal comes from a MaterialX normalmap")
+check(tuple(normal_map.GetInput("scale").Get()) == (0.5, -0.5),
+      "the normal factor is its strength and neg_y flips green")
+check(source_of(normal_map.GetInput("in")).GetIdAttr().Get() == openpbr.IMAGE_VECTOR,
+      "the normal texture is read as vector3, so no colour space is applied")
+
+emitted = source_of(surface.GetInput("emission_color"))
+check(emitted.GetIdAttr().Get() == openpbr.MULTIPLY_COLOR
+      and tuple(emitted.GetInput("in2").Get()) == (1.0, 0.5, 0.25)
+      and source_of(emitted.GetInput("in1")).GetIdAttr().Get() == openpbr.IMAGE_COLOR,
+      "emission colour is the emissive texture times its factor")
+check(surface.GetInput("emission_luminance").Get() == 3.0,
+      "the emissive strength is the emission luminance")
+
+check(not lit_stage.GetPrimAtPath(lit_path + "/occlusion_texture"),
+      "occlusion is left out: OpenPBR has no input for it")
+
+displace = source_of(UsdShade.Material(lit_stage.GetPrimAtPath(lit_path))
+                     .GetDisplacementOutput("mtlx"))
+check(displace.GetIdAttr().Get() == openpbr.DISPLACEMENT,
+      "displacement is on the material's mtlx displacement output")
+check(abs(displace.GetInput("scale").Get() - 0.04) < 1e-6,
+      "its height is the factor times the import scale")
+centred = source_of(displace.GetInput("displacement"))
+check(centred.GetIdAttr().Get() == openpbr.SUBTRACT_FLOAT
+      and abs(centred.GetInput("in2").Get() - 0.4) < 1e-6
+      and source_of(centred.GetInput("in1")).GetIdAttr().Get() == openpbr.IMAGE_FLOAT,
+      "the displacement sample is centred on mid")
+
+preview_stage = Usd.Stage.CreateInMemory()
+usd.author_scene(preview_stage, lit, scale=2.0, material_style="preview")
+height = UsdShade.Shader(preview_stage.GetPrimAtPath(lit_path + "/displacement_texture"))
+check(numpy.allclose(height.GetInput("scale").Get(), (0.04, 0.04, 0.04, 1.0))
+      and numpy.allclose(height.GetInput("bias").Get(), (-0.016, -0.016, -0.016, 0.0)),
+      "the preview's displacement uses the same height and mid")
+bumped = UsdShade.Shader(preview_stage.GetPrimAtPath(lit_path + "/normal_texture"))
+check(numpy.allclose(bumped.GetInput("scale").Get(), (1.0, -1.0, 2.0, 1.0))
+      and numpy.allclose(bumped.GetInput("bias").Get(), (-0.5, 0.5, -1.0, 0.0)),
+      "the preview's normal uses the same strength and flip")
+
+glow = Cache()
+glow.add_mesh(quad_and_tri(mesh_id="g1", name="Glow"))
+glow.materials["g1"] = {"textures": {"emissive": {"factor": [0.2, 0.4, 0.6], "strength": 2.0}}}
+glow_stage = Usd.Stage.CreateInMemory()
+usd.author_scene(glow_stage, glow, material_style="openpbr")
+glow_surface = UsdShade.Shader(glow_stage.GetPrimAtPath("/nomad/Materials/Glow/OpenPBR"))
+check(numpy.allclose(glow_surface.GetInput("emission_color").Get(), (0.2, 0.4, 0.6))
+      and glow_surface.GetInput("emission_luminance").Get() == 2.0,
+      "with no emissive texture, the factor is the emission colour")
+
+print("\nnormal, emission and displacement ok")
