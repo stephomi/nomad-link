@@ -15,7 +15,7 @@ import hou
 import numpy
 
 from . import convert
-from .client import DEFAULT_PORT, client
+from .client import DEFAULT_PORT, client, texture_folder
 
 IN_TYPE = "nomad_link_in"
 OUT_TYPE = "nomad_link_out"
@@ -93,9 +93,35 @@ def refresh_status():
 
 def refresh_inputs():
     """Called from the pump when the cache changed: dirty every reading node."""
-    for node in list(_instances(IN_TYPE)) + list(_import_lops()):
-        (node.node("build") or node).invalidateOutput()
+    _recook(list(_instances(IN_TYPE)) + list(_import_lops()))
     refresh_status()
+
+
+def _recook(readers):
+    for node in readers:
+        (node.node("build") or node).invalidateOutput()
+
+
+def _after_save(event_type, **kwargs):
+    """After a save that moves $HIP, the Import LOPs recook and copy their textures into it."""
+    if event_type != hou.hipFileEventType.AfterSave or kwargs.get("autosave"):
+        return
+    folder = client().textures_folder
+    if folder is not None and folder != texture_folder():
+        _recook(_import_lops())
+
+
+def _install_save_hook():
+    """Exactly one _after_save among the scene event callbacks, also after a module reload."""
+    current = False
+    for callback in hou.hipFile.eventCallbacks():
+        if callback is _after_save:
+            current = True
+        elif (getattr(callback, "__module__", None),
+              getattr(callback, "__name__", None)) == (__name__, "_after_save"):
+            hou.hipFile.removeEventCallback(callback)
+    if not current:
+        hou.hipFile.addEventCallback(_after_save)
 
 
 def store_mesh_id(node_path, mesh_id):
@@ -333,6 +359,7 @@ def cook_import(lop):
 
     usd.report_problems = _note
 
+    _install_save_hook()
     started = time.time()
     usd.author_scene(
         lop.editableStage(),
@@ -345,6 +372,7 @@ def cook_import(lop):
         environment_path=hou.text.expandString(_eval(lop, "envpath", "") or ""),
         light_scale=_eval(lop, "lightscale", 1.0),
         material_style=_eval(lop, "matstyle", "openpbr") or "openpbr",
+        place=link.texture_file,
     )
     link.record_cook(time.time() - started)
 

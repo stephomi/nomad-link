@@ -7,7 +7,9 @@ Builds the real HDAs, cooks them, and checks the geometry that comes out of
 each direction. No Nomad and no network beyond loopback.
 """
 import os
+import shutil
 import sys
+import tempfile
 
 import numpy
 
@@ -274,6 +276,21 @@ image = find_image()
 check(image.GetInput("file").Get().path == cached,
       "and it points at the cached blob: %s" % image.GetInput("file").Get().path)
 
+scene_folders = []
+for scene_name in ("scene.hip", "moved.hip"):
+    scene_folders.append(tempfile.mkdtemp(prefix="nomad_link_hip_",
+                                          dir=hou.text.expandString("$HOUDINI_TEMP_DIR")))
+    hou.hipFile.save(os.path.join(scene_folders[-1], scene_name))
+    beside = os.path.join(scene_folders[-1], "tex", "nomad_link")
+    check(wait(link, lambda: os.path.dirname(find_image().GetInput("file").Get().path) == beside),
+          "after saving %s the material's texture is in $HIP/tex/nomad_link" % scene_name)
+    placed = find_image().GetInput("file").Get().path
+    check(os.path.basename(placed).startswith("Sculpt_color_") and placed.endswith(".png")
+          and open(placed, "rb").read() == PNG,
+          "named geo_channel_id, byte for byte: %s" % os.path.basename(placed))
+check([getattr(c, "__name__", "") for c in hou.hipFile.eventCallbacks()].count("_after_save") == 1,
+      "one save callback, however often the LOP cooks")
+
 # a second light must show up without anyone touching the node
 nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
             "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
@@ -312,4 +329,6 @@ check(copy.evalParm("meshid") == "", "its inherited id was cleared")
 check(node_out.evalParm("meshid") == "nomad_side_id", "the original's id is untouched")
 
 link.disconnect()
+for folder in scene_folders:
+    shutil.rmtree(folder, ignore_errors=True)
 print("\nall good")

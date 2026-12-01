@@ -63,7 +63,7 @@ def unique_child(parent_path, name, taken):
 
 def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_lights=True,
                  import_cameras=True, import_environment=True, light_scale=1.0,
-                 material_style="openpbr", environment_path=""):
+                 material_style="openpbr", environment_path="", place=None):
     """Write everything the client has cached onto `stage`. Returns prim paths."""
     UsdGeom.Xform.Define(stage, ROOT)
     try:
@@ -92,7 +92,10 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
             path = unique_child(MATERIALS, name, material_names)
             builder = openpbr.author if material_style == "openpbr" else author_material
             try:
-                materials[key] = builder(stage, path, block, cache.textures, mesh, scale=scale)
+                references = [(entry.get("texture_id"), name, channel)
+                              for channel, entry in (block.get("textures") or {}).items()]
+                textures = placed_textures(cache.textures, references, place)
+                materials[key] = builder(stage, path, block, textures, mesh, scale=scale)
             except Exception as exc:
                 problems.append("material %s: %s" % (name, exc))
                 continue
@@ -116,7 +119,10 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
         entries.setdefault(link_id, ("group", group))
 
     if import_environment:
-        dome = author_environment(stage, getattr(cache, "display", {}), cache.textures,
+        display = getattr(cache, "display", {})
+        _key, texture_id = environment_value(display, "texture")
+        textures = placed_textures(cache.textures, [(texture_id, "Environment", "")], place)
+        dome = author_environment(stage, display, textures,
                                   light_scale=light_scale, search_path=environment_path)
         if dome is not None:
             written.append(dome.GetPath().pathString)
@@ -193,6 +199,14 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
 
 
 # ----------------------------------------------------------------------- mesh
+
+def placed_textures(textures, references, place):
+    """The referenced textures, each path from place(texture_id, owner, channel); all if no place."""
+    if place is None:
+        return textures
+    return {texture_id: dict(textures[texture_id], path=place(texture_id, owner, channel))
+            for texture_id, owner, channel in references if texture_id in textures}
+
 
 def report_problems(problems):
     """Anything odd hit while authoring. Overridden by the node side so it surfaces."""

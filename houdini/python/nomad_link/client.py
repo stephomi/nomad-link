@@ -8,6 +8,8 @@ the decoded mesh cache -- never the network.
 import hashlib
 import json
 import os
+import re
+import shutil
 import threading
 import time
 import uuid
@@ -79,7 +81,21 @@ def texture_cache():
     except Exception:
         import tempfile
         base = tempfile.gettempdir()
-    path = os.path.join(base, "nomad_link_textures")
+    return _folder(os.path.join(base, "nomad_link_textures"))
+
+
+def texture_folder():
+    """Where materials take their textures from: $HIP/tex/nomad_link once the scene is saved."""
+    try:
+        import hou
+        if not hou.hipFile.isNewFile():
+            return _folder(hou.text.expandString("$HIP/tex/nomad_link"))
+    except Exception:
+        pass
+    return texture_cache()
+
+
+def _folder(path):
     if not os.path.isdir(path):
         try:
             os.makedirs(path)
@@ -122,6 +138,7 @@ class Client:
         self.cameras = {}         # link_id -> camera_object header
         self.groups = {}          # link_id -> transform-only node (0.11.37)
         self.textures = {}        # texture_id -> {"name": ..., "path": ...} on disk
+        self.textures_folder = None
         self.display = {}         # shading_config settings (legacy internal name)
         self.postprocess = {}     # cached if received; Houdini does not advertise it
         self.working_camera = {}  # newest `camera` message: Nomad's own viewport
@@ -607,6 +624,24 @@ class Client:
                            and other["mesh_id"] != wanted
                            for other in self.meshes.values())
         return True
+
+    def texture_file(self, texture_id, owner, channel):
+        """A cached texture's file for one material: owner_channel_<id> in texture_folder()."""
+        blob = self.textures[texture_id]
+        folder = self.textures_folder = texture_folder()
+        if os.path.dirname(blob["path"]) == folder:
+            return blob["path"]
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", "_".join(filter(None, (owner, channel)))).strip("_")
+        digest = hashlib.sha1(str(texture_id).encode("utf-8")).hexdigest()[:8]
+        target = os.path.join(folder, "%s_%s%s" % (stem or "texture", digest,
+                                                   os.path.splitext(blob["path"])[1]))
+        if not os.path.exists(target):
+            try:
+                shutil.copyfile(blob["path"], target)
+            except OSError as exc:
+                self.note("could not copy texture %s: %s" % (blob.get("name") or texture_id, exc))
+                return blob["path"]
+        return target
 
     def _store_texture(self, header, binary):
         """Blobs are immutable per id; cache them on disk so USD can reference them."""
