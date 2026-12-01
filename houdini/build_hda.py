@@ -141,16 +141,6 @@ def import_parm_group():
 
     scale = hou.FloatParmTemplate("scale", "Scale", 1, default_value=(1.0,), min=0.001, max=100.0)
     scale.setHelp("Uniform scale applied to positions and transforms.")
-    light_scale = hou.FloatParmTemplate("lightscale", "Light Intensity Scale", 1,
-                                        default_value=(1.0,), min=0.0, max=100.0)
-    light_scale.setHelp("Nomad's light strengths are not in Karma's units; tune here.")
-
-    env_path = hou.StringParmTemplate("envpath", "Environment Search Path", 1,
-                                      default_value=("",),
-                                      string_type=hou.stringParmType.FileReference)
-    env_path.setHelp("Nomad names its HDRI (env_name) but does not send the pixels. "
-                     "Point this at a folder holding that file and the DomeLight gets "
-                     "its texture; several folders can be separated by a colon.")
 
     style = hou.StringParmTemplate(
         "matstyle", "Material Style", 1, default_value=("openpbr",),
@@ -176,12 +166,7 @@ def import_parm_group():
          toggle("importmaterials", "Import Materials", True,
                 "Nomad's material block, with its textures."),
          style,
-         toggle("importlights", "Import Lights", True),
-         toggle("importcameras", "Import Cameras", True),
-         toggle("importenv", "Import Environment", True,
-                "Nomad's environment as a UsdLux DomeLight."),
-         env_path,
-         scale, light_scale],
+         scale],
         folder_type=hou.folderType.Simple,
     ))
     return group
@@ -307,8 +292,7 @@ def main():
     stage = hou.node("/stage")
     subnet, build = build_import(stage)
     make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
-               ("scale", "lightscale", "importmaterials", "importlights",
-                "importcameras", "importenv", "matstyle", "envpath"), 0, 1)
+               ("scale", "importmaterials", "matstyle"), 0, 1)
 
     container.destroy()
     hou.hda.installFile(HDA_FILE)

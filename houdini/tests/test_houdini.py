@@ -196,7 +196,7 @@ nomad.send({"type": "camera_object", "link_id": "c1", "name": "Shot", "fov_y": 3
 check(wait(link, lambda: link.materials and link.lights and link.cameras),
       "the scene objects reach the cache")
 
-from pxr import UsdGeom, UsdLux, UsdShade  # noqa: E402
+from pxr import UsdGeom, UsdShade  # noqa: E402
 
 usd_stage = lop.stage()
 paths = [p.GetPath().pathString for p in usd_stage.Traverse()]
@@ -221,8 +221,9 @@ check(abs(surface.GetInput("specular_roughness").Get() - 0.35) < 1e-6,
       "material values reached USD")
 check(bool(bound.GetSurfaceOutput("mtlx").GetConnectedSource()),
       "bound on the mtlx render context")
-check(bool(UsdLux.SphereLight(usd_stage.GetPrimAtPath("/nomad/Key"))), "the spot light is a prim")
-check(bool(UsdGeom.Camera(usd_stage.GetPrimAtPath("/nomad/Shot"))), "the camera is a prim")
+check(not usd_stage.GetPrimAtPath("/nomad/Key") and not usd_stage.GetPrimAtPath("/nomad/Shot")
+      and not usd_stage.GetPrimAtPath("/nomad/Environment"),
+      "Nomad's lights, cameras and environment stay off the stage: geometry and materials only")
 
 # an instance must share the original's material, not lose it
 instance_matrix = list(convert.IDENTITY)
@@ -292,10 +293,16 @@ check([getattr(c, "__name__", "") for c in hou.hipFile.eventCallbacks()].count("
       "one save callback, however often the LOP cooks")
 
 # a second light must show up without anyone touching the node
-nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
-            "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
-check(wait(link, lambda: bool(UsdLux.DistantLight(lop.stage().GetPrimAtPath("/nomad/Rim")))),
-      "the LOP recooked and the new light is on the stage")
+nomad.send({"type": "material", "mesh_id": "m1", "material": {"roughness": 0.6}})
+
+
+def roughness():
+    shader = UsdShade.Shader(lop.stage().GetPrimAtPath(bound.GetPath().pathString + "/OpenPBR"))
+    value = shader.GetInput("specular_roughness").Get() if shader else None
+    return value is not None and abs(value - 0.6) < 1e-6
+
+
+check(wait(link, roughness), "the LOP recooked and the new roughness is on the stage")
 
 # Clear Cache: the cache is a session singleton, so a node cannot own its reset
 check(len(link.meshes) > 0 and len(link.textures) > 0, "there is something to clear")
