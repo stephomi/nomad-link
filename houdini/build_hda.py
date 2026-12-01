@@ -22,6 +22,8 @@ PY = hou.scriptLanguage.Python
 # Pasting copies the hidden ids with the node, so a duplicate would keep replacing
 # the original's mesh in Nomad. OnCreated does not run for a paste; OnLoaded does,
 # and also on file load, where the ids must survive.
+IMPORT_SYNC = "import nomad_link\nnomad_link.sync_materials(kwargs['node'])\n"
+
 OUT_ON_LOADED = '''\
 if not hou.hipFile.isLoadingHipFile():
     for name in ("meshid", "geoid"):
@@ -48,6 +50,13 @@ def toggle(name, label, default=True, help_text=""):
     if help_text:
         parm.setHelp(help_text)
     return parm
+
+
+def syncing(template):
+    """`template` with a callback that rebuilds the Import LOP's MaterialX builders."""
+    template.setScriptCallback("import nomad_link; nomad_link.sync_materials(kwargs['node'])")
+    template.setScriptCallbackLanguage(PY)
+    return template
 
 
 def connection_folder():
@@ -142,14 +151,6 @@ def import_parm_group():
     scale = hou.FloatParmTemplate("scale", "Scale", 1, default_value=(1.0,), min=0.001, max=100.0)
     scale.setHelp("Uniform scale applied to positions and transforms.")
 
-    style = hou.StringParmTemplate(
-        "matstyle", "Material Style", 1, default_value=("openpbr",),
-        menu_items=("openpbr", "preview"),
-        menu_labels=("MaterialX OpenPBR", "UsdPreviewSurface"),
-    )
-    style.setHelp("OpenPBR covers subsurface, refraction and paint compositing that "
-                  "UsdPreviewSurface cannot express. Preview surface is more portable.")
-
     group.append(hou.FolderParmTemplate(
         "import", "Import",
         [button("getsel", "Get Selection", "get_selection",
@@ -163,10 +164,10 @@ def import_parm_group():
          button("enablesync", "Enable All Sync Channels", "enable_sync",
                 "Nomad ships with sync_lights and sync_materials off, so those "
                 "edits only arrive on an explicit Get Scene until this is set."),
-         toggle("importmaterials", "Import Materials", True,
-                "Nomad's material block, with its textures."),
-         style,
-         scale],
+         syncing(toggle("importmaterials", "Import Materials", True,
+                        "Nomad's materials as USD MaterialX Builders in the materials "
+                        "library inside this node, with their textures.")),
+         syncing(scale)],
         folder_type=hou.folderType.Simple,
     ))
     return group
@@ -178,8 +179,12 @@ def build_import(container):
         child.destroy()
     build = subnet.createNode("pythonscript", "build")
     build.parm("python").set("import nomad_link\nnomad_link.cook_import(hou.pwd())\n")
+    # cause: Nomad's materials had no node to open or edit; also changes: they come from builders
+    materials = build.createOutputNode("materiallibrary", "materials")
+    materials.parm("matpathprefix").set("/nomad/Materials/")
+    materials.parm("genpreviewshaders").set(0)
     output = subnet.createNode("output", "output0")
-    output.setInput(0, build)
+    output.setInput(0, materials)
     output.setDisplayFlag(True)
     subnet.layoutChildren()
     return subnet, build
@@ -253,7 +258,7 @@ def link_parms(node, names):
 
 
 def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_inputs,
-               events=None):
+               events=None, editable=None):
     asset = subnet.createDigitalAsset(
         name=name,
         hda_file_name=HDA_FILE,
@@ -267,6 +272,9 @@ def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_i
     for event, script in (events or {}).items():
         definition.addSection(event, script)
         definition.setExtraFileOption("%s/IsPython" % event, True)
+    if editable:
+        definition.addSection("EditableNodes", editable)
+        definition.addSection("DiveTarget", editable)
     asset.allowEditingOfContents()
     link_parms(asset.node(inner), linked)
     definition.updateFromNode(asset)
@@ -292,7 +300,8 @@ def main():
     stage = hou.node("/stage")
     subnet, build = build_import(stage)
     make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
-               ("scale", "importmaterials", "matstyle"), 0, 1)
+               ("scale", "importmaterials"), 0, 1,
+               events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials")
 
     container.destroy()
     hou.hda.installFile(HDA_FILE)

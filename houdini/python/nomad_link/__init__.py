@@ -28,6 +28,7 @@ try:
         send_geometry,
         status_text,
         store_mesh_id,
+        sync_materials,
     )
 except ImportError:  # no hou: the codecs and the client still work
     pass

@@ -20,7 +20,7 @@ import os
 import numpy
 from pxr import Gf, Sdf, Tf, UsdGeom, UsdLux, UsdShade, Vt
 
-from . import convert, openpbr
+from . import convert
 
 IDENTITY = convert.IDENTITY
 ROOT = "/nomad"
@@ -63,7 +63,7 @@ def unique_child(parent_path, name, taken):
 
 def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_lights=True,
                  import_cameras=True, import_environment=True, light_scale=1.0,
-                 material_style="openpbr", environment_path="", place=None):
+                 material_style="bind", environment_path="", place=None):
     """Write everything the client has cached onto `stage`. Returns prim paths."""
     UsdGeom.Xform.Define(stage, ROOT)
     try:
@@ -78,28 +78,9 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
     keys = {}
     if import_materials:
         keys = material_keys(cache)
-        wanted = []
-        for key in keys.values():
-            if key not in wanted:
-                wanted.append(key)
-        if wanted:
-            UsdGeom.Scope.Define(stage, MATERIALS)
-        material_names = set()
-        for key in wanted:
-            mesh = cache.meshes.get(key)
-            block = cache.materials.get(key, {})
-            name = mesh["name"] if mesh else key
-            path = unique_child(MATERIALS, name, material_names)
-            builder = openpbr.author if material_style == "openpbr" else author_material
-            try:
-                references = [(entry.get("texture_id"), name, channel)
-                              for channel, entry in (block.get("textures") or {}).items()]
-                textures = placed_textures(cache.textures, references, place)
-                materials[key] = builder(stage, path, block, textures, mesh, scale=scale)
-            except Exception as exc:
-                problems.append("material %s: %s" % (name, exc))
-                continue
-            written.append(path)
+        materials = author_materials(stage, cache, keys, scale=scale, material_style=material_style,
+                                     place=place, problems=problems)
+        written.extend(material.GetPath().pathString for material in materials.values())
 
     # objects nest under their parent when Nomad names one, else under /nomad
     entries = {}
@@ -199,6 +180,47 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
 
 
 # ----------------------------------------------------------------------- mesh
+
+def material_entries(cache, keys, place=None):
+    """[(key, path, block, textures, mesh)] per material key, named after its mesh, uniquely."""
+    wanted = []
+    for key in keys.values():
+        if key not in wanted:
+            wanted.append(key)
+    entries = []
+    names = set()
+    for key in wanted:
+        mesh = cache.meshes.get(key)
+        block = cache.materials.get(key, {})
+        name = mesh["name"] if mesh else key
+        references = [(entry.get("texture_id"), name, channel)
+                      for channel, entry in (block.get("textures") or {}).items()]
+        entries.append((key, unique_child(MATERIALS, name, names), block,
+                        placed_textures(cache.textures, references, place), mesh))
+    return entries
+
+
+def author_materials(stage, cache, keys, scale=1.0, material_style="bind", place=None,
+                     problems=None):
+    """{key: UsdShade.Material} under MATERIALS: empty to bind to, or UsdPreviewSurface."""
+    entries = material_entries(cache, keys, place)
+    if entries:
+        UsdGeom.Scope.Define(stage, MATERIALS)
+    builder = {"preview": author_material, "bind": bind_material}[material_style]
+    materials = {}
+    for key, path, block, textures, mesh in entries:
+        try:
+            materials[key] = builder(stage, path, block, textures, mesh, scale=scale)
+        except Exception as exc:
+            if problems is not None:
+                problems.append("material %s: %s" % (path.rsplit("/", 1)[-1], exc))
+    return materials
+
+
+def bind_material(stage, path, *_args, **_kwargs):
+    """An empty Material at `path` for the meshes to bind to; a Material Library fills it."""
+    return UsdShade.Material.Define(stage, path)
+
 
 def placed_textures(textures, references, place):
     """The referenced textures, each path from place(texture_id, owner, channel); all if no place."""

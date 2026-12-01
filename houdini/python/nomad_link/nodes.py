@@ -92,7 +92,9 @@ def refresh_status():
 
 
 def refresh_inputs():
-    """Called from the pump when the cache changed: dirty every reading node."""
+    """Called from the pump when the cache changed: builders synced, every reading node dirtied."""
+    for lop in _import_lops():
+        sync_materials(lop)
     _recook(list(_instances(IN_TYPE)) + list(_import_lops()))
     refresh_status()
 
@@ -103,12 +105,13 @@ def _recook(readers):
 
 
 def _after_save(event_type, **kwargs):
-    """After a save that moves $HIP, the Import LOPs recook and copy their textures into it."""
+    """After a save that moves $HIP, the builders are rebuilt on textures copied into it."""
     if event_type != hou.hipFileEventType.AfterSave or kwargs.get("autosave"):
         return
     folder = client().textures_folder
     if folder is not None and folder != texture_folder():
-        _recook(_import_lops())
+        for lop in _import_lops():
+            sync_materials(lop)
 
 
 def _install_save_hook():
@@ -369,10 +372,24 @@ def cook_import(lop):
         import_lights=False,
         import_cameras=False,
         import_environment=False,
-        material_style=_eval(lop, "matstyle", "openpbr") or "openpbr",
-        place=link.texture_file,
+        material_style="bind",
     )
     link.record_cook(time.time() - started)
+
+
+def sync_materials(lop):
+    """The Import LOP's MaterialX builders made, replaced or removed to match Nomad's materials."""
+    from . import builders, usd
+    library = lop.node("materials")
+    link = client()
+    if library is None or not link.meshes:
+        return
+    entries = []
+    if _eval(lop, "importmaterials", 1):
+        entries = [(path.rsplit("/", 1)[-1], block, textures, mesh) for _key, path, block, textures, mesh
+                   in usd.material_entries(link, usd.material_keys(link), link.texture_file)]
+    with hou.undos.disabler():
+        builders.sync(library, entries, _eval(lop, "scale", 1.0) or 1.0)
 
 
 # -------------------------------------------------------------- Out SOP (write)

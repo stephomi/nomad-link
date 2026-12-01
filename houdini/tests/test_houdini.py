@@ -217,10 +217,23 @@ check(bool(bound), "a material is bound to the mesh")
 surface = UsdShade.Shader(usd_stage.GetPrimAtPath(bound.GetPath().pathString + "/OpenPBR"))
 check(surface.GetIdAttr().Get() == "ND_open_pbr_surface_surfaceshader",
       "the material is an OpenPBR surface")
-check(abs(surface.GetInput("specular_roughness").Get() - 0.35) < 1e-6,
-      "material values reached USD")
-check(bool(bound.GetSurfaceOutput("mtlx").GetConnectedSource()),
+material_path = bound.GetPath().pathString
+
+
+def roughness_is(expected):
+    shader = UsdShade.Shader(lop.stage().GetPrimAtPath(material_path + "/OpenPBR"))
+    port = shader.GetInput("specular_roughness") if shader else None
+    return bool(port) and port.Get() is not None and abs(port.Get() - expected) < 1e-6
+
+
+check(wait(link, lambda: roughness_is(0.35)),
+      "material values reached USD, through the builder in the LOP's materials library")
+check(lop.node("materials/Sculpt/OpenPBR") is not None,
+      "the material is a USD MaterialX Builder with an OpenPBR Surface inside the LOP")
+check(bool(UsdShade.Material(lop.stage().GetPrimAtPath(material_path))
+           .GetSurfaceOutput("mtlx").GetConnectedSource()),
       "bound on the mtlx render context")
+usd_stage = lop.stage()
 check(not usd_stage.GetPrimAtPath("/nomad/Key") and not usd_stage.GetPrimAtPath("/nomad/Shot")
       and not usd_stage.GetPrimAtPath("/nomad/Environment"),
       "Nomad's lights, cameras and environment stay off the stage: geometry and materials only")
@@ -239,9 +252,9 @@ copied = lop.stage()
 copy_prim = copied.GetPrimAtPath("/nomad/Sculpt_Copy")
 copy_material = UsdShade.MaterialBindingAPI(copy_prim).GetDirectBinding().GetMaterial()
 check(bool(copy_material), "the instance has a material bound")
-check(copy_material.GetPath() == bound.GetPath(),
+check(copy_material.GetPath().pathString == material_path,
       "and it is the original's material, not a bare one: %s vs %s"
-      % (copy_material.GetPath(), bound.GetPath()))
+      % (copy_material.GetPath(), material_path))
 materials_scope = copied.GetPrimAtPath("/nomad/Materials")
 check(len(list(materials_scope.GetChildren())) == 1,
       "one material is authored for both, not one per instance")
@@ -292,17 +305,9 @@ for scene_name in ("scene.hip", "moved.hip"):
 check([getattr(c, "__name__", "") for c in hou.hipFile.eventCallbacks()].count("_after_save") == 1,
       "one save callback, however often the LOP cooks")
 
-# a second light must show up without anyone touching the node
 nomad.send({"type": "material", "mesh_id": "m1", "material": {"roughness": 0.6}})
-
-
-def roughness():
-    shader = UsdShade.Shader(lop.stage().GetPrimAtPath(bound.GetPath().pathString + "/OpenPBR"))
-    value = shader.GetInput("specular_roughness").Get() if shader else None
-    return value is not None and abs(value - 0.6) < 1e-6
-
-
-check(wait(link, roughness), "the LOP recooked and the new roughness is on the stage")
+check(wait(link, lambda: roughness_is(0.6)),
+      "Nomad's material change rebuilt the builder and reached the stage")
 
 # Clear Cache: the cache is a session singleton, so a node cannot own its reset
 check(len(link.meshes) > 0 and len(link.textures) > 0, "there is something to clear")
