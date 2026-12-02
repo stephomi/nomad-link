@@ -76,7 +76,10 @@ menu picks what they are built as: **MaterialX** (USD MaterialX Builders with
 OpenPBR, the default) or **Octane** (Octane Universal Materials). Octane reads only
 `displayColor` through MaterialX, so for Nomad's metal, roughness and opacity paint
 in Octane, choose Octane; its materials read the paint with Octane's vertex
-attribute nodes.
+attribute nodes. **Import Lights**, **Import Cameras** and **Import Environment**,
+all on by default, bring Nomad's lights, cameras and environment (as a Dome Light).
+Nomad names its built-in environment images without sending them, so point
+**Environment Search Path** at a folder that holds them.
 
 To keep the scene as a USD file, put a File Cache LOP after the node.
 

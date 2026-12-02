@@ -248,7 +248,7 @@ nomad.send({"type": "camera_object", "link_id": "c1", "name": "Shot", "fov_y": 3
 check(wait(link, lambda: link.materials and link.lights and link.cameras),
       "the scene objects reach the cache")
 
-from pxr import UsdGeom, UsdShade  # noqa: E402
+from pxr import UsdGeom, UsdLux, UsdShade  # noqa: E402
 
 usd_stage = lop.stage()
 paths = [p.GetPath().pathString for p in usd_stage.Traverse()]
@@ -285,10 +285,41 @@ check(lop.node("materials/Sculpt/OpenPBR") is not None,
 check(bool(UsdShade.Material(lop.stage().GetPrimAtPath(material_path))
            .GetSurfaceOutput("mtlx").GetConnectedSource()),
       "bound on the mtlx render context")
-usd_stage = lop.stage()
-check(not usd_stage.GetPrimAtPath("/nomad/Key") and not usd_stage.GetPrimAtPath("/nomad/Shot")
-      and not usd_stage.GetPrimAtPath("/nomad/Environment"),
-      "Nomad's lights, cameras and environment stay off the stage: geometry and materials only")
+nomad.send({"type": "shading_config", "shading": {"environment_name": "studio_1k.hdr"}})
+SCENE_OBJECTS = {"importlights": "/nomad/Key", "importcameras": "/nomad/Shot",
+                 "importenv": "/nomad/Environment"}
+check(wait(link, lambda: all(lop.stage().GetPrimAtPath(p) for p in SCENE_OBJECTS.values())),
+      "by default Nomad's light, camera and environment are on the stage")
+for toggle_name, path in SCENE_OBJECTS.items():
+    lop.parm(toggle_name).set(0)
+    left = [p for p in SCENE_OBJECTS.values() if lop.stage().GetPrimAtPath(p)]
+    check(left == [p for p in SCENE_OBJECTS.values() if p != path],
+          "%s off takes only %s off the stage" % (toggle_name, path))
+    lop.parm(toggle_name).set(1)
+
+
+def key_intensity():
+    return UsdLux.SphereLight(lop.stage().GetPrimAtPath("/nomad/Key")).GetIntensityAttr().Get()
+
+
+intensity = key_intensity()
+lop.parm("lightscale").set(2.0)
+check(abs(key_intensity() / intensity - 2.0) < 1e-5, "Light Intensity Scale multiplies the lights")
+lop.parm("lightscale").set(1.0)
+hdri_folder = tempfile.mkdtemp(prefix="nomad_link_hdri_",
+                               dir=hou.text.expandString("$HOUDINI_TEMP_DIR"))
+open(os.path.join(hdri_folder, "studio_1k.hdr"), "w").write("x")
+lop.parm("envpath").set(hdri_folder)
+dome_file = UsdLux.DomeLight(lop.stage().GetPrimAtPath("/nomad/Environment")).GetTextureFileAttr().Get()
+check(dome_file is not None and dome_file.path == os.path.join(hdri_folder, "studio_1k.hdr"),
+      "Environment Search Path finds the HDRI Nomad names")
+lop.parm("envpath").set("")
+shutil.rmtree(hdri_folder, ignore_errors=True)
+
+nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
+            "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
+check(wait(link, lambda: bool(UsdLux.DistantLight(lop.stage().GetPrimAtPath("/nomad/Rim")))),
+      "a new Nomad light reaches the stage without touching the node")
 
 # an instance must share the original's material, not lose it
 instance_matrix = list(convert.IDENTITY)

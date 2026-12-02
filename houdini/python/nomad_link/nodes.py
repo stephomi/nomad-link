@@ -370,9 +370,11 @@ def cook_import(lop):
         client(),
         scale=_eval(lop, "scale", 1.0) or 1.0,
         import_materials=bool(_eval(lop, "importmaterials", 1)),
-        import_lights=False,
-        import_cameras=False,
-        import_environment=False,
+        import_lights=bool(_eval(lop, "importlights", 1)),
+        import_cameras=bool(_eval(lop, "importcameras", 1)),
+        import_environment=bool(_eval(lop, "importenv", 1)),
+        environment_path=_eval(lop, "envpath", "") or "",
+        light_scale=_eval(lop, "lightscale", 1.0),
         material_style="bind",
     )
     link.record_cook(time.time() - started)

@@ -188,6 +188,26 @@ def material_menu():
     return syncing(menu)
 
 
+def scene_object_parms():
+    # cause: no way to import Nomad's lights, cameras, environment; also changes: on by default
+    env_path = hou.StringParmTemplate("envpath", "Environment Search Path", 1, default_value=("",),
+                                      string_type=hou.stringParmType.FileReference,
+                                      file_type=hou.fileType.Directory)
+    env_path.setHelp("Folders holding the environment image Nomad names, separated by : "
+                     "(; on Windows). Nomad does not send its built-in images.")
+    env_path.setConditional(hou.parmCondType.DisableWhen, "{ importenv == 0 }")
+    light_scale = hou.FloatParmTemplate("lightscale", "Light Intensity Scale", 1,
+                                        default_value=(1.0,), min=0.0, max=100.0)
+    light_scale.setHelp("Multiplies the intensity of Nomad's lights and environment.")
+    light_scale.setConditional(hou.parmCondType.DisableWhen,
+                               "{ importlights == 0 importenv == 0 }")
+    return [toggle("importlights", "Import Lights", True, "Nomad's lights as USD lights."),
+            toggle("importcameras", "Import Cameras", True, "Nomad's cameras as USD cameras."),
+            toggle("importenv", "Import Environment", True,
+                   "Nomad's environment as a Dome Light."),
+            env_path, light_scale]
+
+
 def import_parm_group():
     """The Solaris side: the whole Nomad scene onto a stage."""
     group = hou.ParmTemplateGroup()
@@ -205,7 +225,8 @@ def import_parm_group():
            syncing(toggle("importmaterials", "Import Materials", True,
                           "Nomad's materials as builders in the materials library inside "
                           "this node, with their textures.")),
-           material_menu()],
+           material_menu()]
+        + scene_object_parms(),
         folder_type=hou.folderType.Tabs,
     ))
     return group
