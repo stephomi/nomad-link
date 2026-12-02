@@ -17,8 +17,8 @@ IDENTITY = [1.0 if i % 5 == 0 else 0.0 for i in range(16)]
 
 
 class Channel(collections.namedtuple("Channel", "name key attrib size default import_color fmt "
-                                                "primvar value_type preview openpbr")):
-    """A Nomad channel's name in the mesh, Houdini, the wire, USD and OpenPBR; None where absent."""
+                                                "primvar value_type preview openpbr octane")):
+    """A Nomad channel's name in the mesh, Houdini, the wire, USD, OpenPBR and Octane's Universal."""
     __slots__ = ()
 
 
@@ -26,19 +26,23 @@ WIRE_FORMATS = {"uint8_norm": ("u1", 255.0), "uint16_norm": ("u2", 65535.0)}
 
 CHANNELS = (
     Channel("color", "color", "Cd", 3, 1.0, True, "rgbm8",
-            "displayColor", "Color3f", "diffuseColor", "base_color"),
+            "displayColor", "Color3f", "diffuseColor", "base_color", "albedo"),
     Channel("opacity", "alpha", "Alpha", 1, 1.0, True, "uint8_norm",
-            "displayOpacity", "Float", "opacity", "geometry_opacity"),
+            "displayOpacity", "Float", "opacity", "geometry_opacity", "opacity"),
     Channel("roughness", "rough", "rough", 1, 0.3, True, "uint8_norm",
-            "rough", "Float", "roughness", "specular_roughness"),
+            "rough", "Float", "roughness", "specular_roughness", "roughness"),
     Channel("metalness", "metallic", "metallic", 1, 0.0, True, "uint8_norm",
-            "metallic", "Float", "metallic", "base_metalness"),
-    Channel("mask", "mask", "mask", 1, 1.0, False, "uint16_norm", "mask", "Float", None, None),
-    Channel("density", "density", "density", 1, 0.0, False, "uint8_norm", "density", "Float", None, None),
-    Channel("emissive", None, None, 3, None, False, None, None, "Color3f", "emissiveColor", "emission_color"),
-    Channel("normal", None, None, 3, None, False, None, None, "Normal3f", "normal", "geometry_normal"),
-    Channel("occlusion", None, None, 1, None, False, None, None, "Float", "occlusion", None),
-    Channel("displacement", None, None, 1, None, False, None, None, "Float", "displacement", None),
+            "metallic", "Float", "metallic", "base_metalness", "metallic"),
+    Channel("mask", "mask", "mask", 1, 1.0, False, "uint16_norm", "mask", "Float", None, None, None),
+    Channel("density", "density", "density", 1, 0.0, False, "uint8_norm", "density", "Float", None, None,
+            None),
+    Channel("emissive", None, None, 3, None, False, None, None, "Color3f", "emissiveColor", "emission_color",
+            "emission"),
+    Channel("normal", None, None, 3, None, False, None, None, "Normal3f", "normal", "geometry_normal",
+            "normal"),
+    Channel("occlusion", None, None, 1, None, False, None, None, "Float", "occlusion", None, None),
+    Channel("displacement", None, None, 1, None, False, None, None, "Float", "displacement", None,
+            "displacement"),
 )
 CHANNEL_BY_NAME = {channel.name: channel for channel in CHANNELS}
 

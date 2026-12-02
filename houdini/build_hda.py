@@ -25,6 +25,24 @@ PY = hou.scriptLanguage.Python
 # and also on file load, where the ids must survive.
 IMPORT_SYNC = "import nomad_link\nnomad_link.sync_materials(kwargs['node'])\n"
 
+TAB_SUBMENU = "Nomad"
+TOOL = '''<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <tool name="$HDA_DEFAULT_TOOL" label="$HDA_LABEL" icon="$HDA_ICON">
+    <toolMenuContext name="viewer">
+      <contextNetType>%(table)s</contextNetType>
+    </toolMenuContext>
+    <toolMenuContext name="network">
+      <contextOpType>$HDA_TABLE_AND_NAME</contextOpType>
+    </toolMenuContext>
+    <toolSubmenu>%(submenu)s</toolSubmenu>
+    <script scriptType="python"><![CDATA[import %(module)s
+
+%(module)s.genericTool(kwargs, '$HDA_NAME')]]></script>
+  </tool>
+</shelfDocument>
+'''
+
 OUT_ON_LOADED = '''\
 if not hou.hipFile.isLoadingHipFile():
     for name in ("meshid", "geoid"):
@@ -76,6 +94,7 @@ def connection_folder():
     port = hou.IntParmTemplate("port", "Port", 1, default_value=(48312,))
     port.setTags({"sidefx::slider": "none"})
     status = hou.LabelParmTemplate("status", "Status", column_labels=("Disconnected",))
+    status.setLabelParmType(hou.labelParmType.Message)
     return hou.FolderParmTemplate(
         "connection", "Connection",
         joined(button("connect", "Connect", "connect_button"),
@@ -158,6 +177,17 @@ def out_parm_group():
     return group
 
 
+def material_menu():
+    # cause: Octane skips MaterialX paint ▸r/octane-geompropvalue; also changes: rebuilds on change
+    menu = hou.StringParmTemplate("material", "Material", 1, default_value=("materialx",),
+                                  menu_items=("materialx", "octane"),
+                                  menu_labels=("MaterialX", "Octane"))
+    menu.setHelp("MaterialX: USD MaterialX Builders with OpenPBR. Octane: Octane Universal "
+                 "Materials, which read Nomad's metal, roughness and opacity paint in Octane.")
+    menu.setConditional(hou.parmCondType.DisableWhen, "{ importmaterials == 0 }")
+    return syncing(menu)
+
+
 def import_parm_group():
     """The Solaris side: the whole Nomad scene onto a stage."""
     group = hou.ParmTemplateGroup()
@@ -173,8 +203,9 @@ def import_parm_group():
                   "edits only arrive on an explicit Get Scene until this is set."),
            syncing(scale_parm("Uniform scale applied to positions and transforms.")),
            syncing(toggle("importmaterials", "Import Materials", True,
-                          "Nomad's materials as USD MaterialX Builders in the materials "
-                          "library inside this node, with their textures."))],
+                          "Nomad's materials as builders in the materials library inside "
+                          "this node, with their textures.")),
+           material_menu()],
         folder_type=hou.folderType.Tabs,
     ))
     return group
@@ -285,6 +316,9 @@ def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_i
     with open(ICON_FILE) as handle:
         definition.addSection("IconSVG", handle.read())
     definition.setIcon("opdef:.?IconSVG")
+    table = definition.nodeTypeCategory().name()
+    definition.addSection("Tools.shelf", TOOL % {
+        "table": table.upper(), "submenu": TAB_SUBMENU, "module": table.lower() + "toolutils"})
     asset.allowEditingOfContents()
     link_parms(asset.node(inner), linked)
     definition.updateFromNode(asset)

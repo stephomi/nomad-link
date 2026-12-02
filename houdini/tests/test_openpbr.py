@@ -112,6 +112,20 @@ paint = UsdShade.Shader(source.GetPrim())
 check(paint.GetIdAttr().Get() == ids.GEOMPROP_COLOR,
       "a painted mesh's base_color is its vertex paint, not paint x tint")
 check(paint.GetInput("geomprop").Get() == "displayColor", "the primvar name is right")
+check(numpy.allclose(tuple(paint.GetInput("default").Get()), (0.9, 0.6, 0.5)),
+      "where a renderer cannot find the paint it falls back to the material colour")
+
+faded = Cache()
+faded_mesh = quad_and_tri(mesh_id="f1", name="Faded")
+faded_mesh["alpha"] = numpy.full(5, 0.5, "f4")
+faded.add_mesh(faded_mesh)
+faded.materials["f1"] = {"opacity": 0.8, "roughness": 0.3}
+faded_shader = UsdShade.Shader(materials(faded).GetPrimAtPath("/nomad/Materials/Faded/OpenPBR"))
+read = UsdShade.Shader(faded_shader.GetInput("geometry_opacity").GetConnectedSource()[0].GetPrim())
+check(read.GetIdAttr().Get() == ids.GEOMPROP_FLOAT and read.GetInput("geomprop").Get() == "displayOpacity",
+      "opacity paint is read from displayOpacity")
+check(abs(read.GetInput("default").Get() - 0.8) < 1e-6,
+      "and falls back to the material's opacity where a renderer cannot find it")
 
 # translucency defaults to true on every Nomad material: it must not scatter
 plain = Cache()

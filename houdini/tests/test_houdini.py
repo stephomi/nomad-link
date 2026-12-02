@@ -83,6 +83,15 @@ check(templates.find("connect").joinsWithNext() and templates.find("port").tags(
       and templates.find("status").type() == hou.parmTemplateType.Label
       and templates.find("host").conditionals()[hou.parmCondType.DisableWhen] == "{ usehost == 0 }",
       "Connect sits beside Disconnect, Port has no slider, Status is a label, Host follows Use Custom Host")
+check(templates.find("status").labelParmType() == hou.labelParmType.Message,
+      "Status is a message line, SideFX's block look")
+for type_name, category in (("nomad_link_in", hou.sopNodeTypeCategory()),
+                            ("nomad_link_out", hou.sopNodeTypeCategory()),
+                            ("nomad_link_import", hou.lopNodeTypeCategory())):
+    asset = hou.nodeType(category, type_name)
+    tool = hou.shelves.tool(hou.shelves.defaultToolName(category.name(), type_name))
+    check(tool is not None and tool.toolMenuLocations() == ("Nomad",),
+          "%s sits under Nomad in the Tab menu" % asset.description())
 connected = []
 nodes.client().connect = lambda host, port: connected.append((host, port))
 node_in.parm("host").set("10.0.0.5")
@@ -202,6 +211,8 @@ check(wait(link, lambda: node_out.evalParm("meshid") == "nomad_side_id"),
 check(hou.nodeType(hou.lopNodeTypeCategory(), "nomad_link_import") is not None,
       "nomad_link_import is installed as a LOP")
 lop = hou.node("/stage").createNode("nomad_link_import")
+check(lop.parm("material").eval() == "materialx" and lop.parm("material").menuItems() == ("materialx", "octane"),
+      "the Import LOP builds MaterialX by default and offers Octane")
 
 nomad.send({"type": "material", "mesh_id": "m1", "material": {
     "color": [0.8, 0.1, 0.1], "roughness": 0.35, "metalness": 0.0}})

@@ -4,19 +4,16 @@ import math
 
 import hou
 
-from . import convert
+from . import convert, layers
 
 SURFACE = "mtlxopen_pbr_surface"
 SUBSURFACE_WEIGHT = 0.5
 ADDITIVE_EMISSION = 1.0
 ADDRESS = {"repeat": "periodic", "clamp": "clamp", "mirror": "mirror"}
 IMAGE_SIGNATURE = {"Color3f": "color3", "Float": "default", "Normal3f": "vector3"}
-LAYER_BY_TYPE = {"Color3f": ("color3", (1.0, 1.0, 1.0)), "Float": ("default", 1.0)}
-TEXTURE_MULTIPLIES = ("color", "opacity")
+SIGNATURE = {"color": "color3", "float": "default"}
 KEPT = ("material_type", "refraction_interior_roughness", "shadow_color", "always_unlit",
         "flip_culling", "translucency", "translucency_factor")
-SCALARS = tuple(row for row in convert.CHANNELS
-                if row.key and row.openpbr and row.value_type == "Float")
 
 MAPPING_NOTES = {
     "reflectance": "specular_weight = reflectance * 2, so Nomad's 0.5 default becomes 1.0",
@@ -51,13 +48,11 @@ def author(builder, block, textures, mesh=None, scale=1.0):
     shader = _node(builder, SURFACE, "OpenPBR")
     builder.node("surface_output").setInput(0, shader)
 
-    channels = block.get("textures") or {}
-    available = {name: textures[channel["texture_id"]]
-                 for name, channel in channels.items()
-                 if textures.get(channel.get("texture_id"))}
-
-    base, alpha = _base_color(builder, shader, block, mesh, available)
-    _scalars(builder, shader, block, mesh, available, alpha)
+    available = layers.available(block, textures)
+    graph = Graph(builder, shader)
+    base, alpha = layers.base_color(graph, block, mesh, available)
+    layers.scalars(graph, block, mesh, available, alpha)
+    _specular(shader, block)
     _normal(builder, shader, block, available)
     _transmission(shader, block)
     _subsurface(shader, block, base)
@@ -70,6 +65,44 @@ def author(builder, block, textures, mesh=None, scale=1.0):
     builder.setComment("Nomad: " + json.dumps(kept, sort_keys=True) if kept else "")
     builder.layoutChildren()
     return shader
+
+
+class Graph:
+    """layers' rules as MtlX VOPs on one USD MaterialX Builder and its OpenPBR Surface."""
+
+    def __init__(self, builder, shader):
+        self.builder, self.shader = builder, shader
+
+    @staticmethod
+    def is_node(source):
+        return isinstance(source, hou.VopNode)
+
+    def combine(self, name, kind, first, second, mix=None):
+        return _combine(self.builder, name, SIGNATURE[kind], first, second, mix)
+
+    def constant(self, name, kind, value):
+        return _node(self.builder, "mtlxconstant", name, SIGNATURE[kind], value=value)
+
+    def paint(self, row, fallback):
+        """The vertex paint primvar, or `fallback` where a renderer cannot find it."""
+        kind = layers.KIND[row.value_type]
+        name = "paint" if row.name == "color" else row.name + "_paint"
+        return _node(self.builder, "mtlxgeompropvalue", name,
+                     SIGNATURE[kind] if kind == "color" else None,
+                     geomprop=row.primvar, default=fallback)
+
+    def texture(self, row, blob, channel=None, rgba=False):
+        """(colour or value, alpha): a MtlX Image, split into rgb and alpha when RGBA."""
+        image = _texture(self.builder, row, blob, channel, rgba)
+        if not rgba:
+            return image, None
+        alpha = _node(self.builder, "mtlxextract", "color_alpha", "color4", index=3,
+                      **{"in": image})
+        return _node(self.builder, "mtlxconvert", "color_rgb", "color4color3",
+                     **{"in": image}), alpha
+
+    def feed(self, row, source):
+        _feed(self.shader, row.openpbr, source)
 
 
 def _node(builder, kind, name, signature=None, **inputs):
@@ -136,100 +169,7 @@ def _texture(builder, row, blob, channel=None, rgba=False):
     return node
 
 
-def _intensity(channel):
-    return max(0.0, min(1.0, float(channel.get("intensity", 1.0))))
-
-
-def _factor(factor, one):
-    """A texture factor in its channel's type: rgb on colour, one number elsewhere."""
-    if factor is None:
-        return one
-    values = [float(v) for v in factor] if isinstance(factor, (list, tuple)) else [float(factor)]
-    if isinstance(one, float):
-        return values[0]
-    return tuple(values[i % len(values)] for i in range(3))
-
-
-def _plain(source, one):
-    return source is None or (not isinstance(source, hou.VopNode) and source == one)
-
-
-def _layer(builder, row, sample, channel, paint):
-    """paint x mix(1, sample x f, w) on colour and opacity, else mix(paint, sample x f, w)."""
-    signature, one = LAYER_BY_TYPE[row.value_type]
-    factor = _factor(channel.get("factor"), one)
-    if factor != one:
-        sample = _combine(builder, row.name + "_factor", signature, sample, factor)
-    weight = _intensity(channel)
-    if row.name not in TEXTURE_MULTIPLIES:
-        if weight == 1.0:
-            return sample
-        base = paint()
-        return _combine(builder, row.name + "_intensity", signature,
-                        row.default if base is None else base, sample, weight)
-    if weight != 1.0:
-        sample = _combine(builder, row.name + "_intensity", signature, one, sample, weight)
-    base = paint()
-    if _plain(base, one):
-        return sample
-    return _combine(builder, row.name + "_layer", signature, base, sample)
-
-
-def _base_color(builder, shader, block, mesh, available):
-    """(colour, alpha): colour is the vertex paint or material colour x the texture layer."""
-    row = convert.CHANNEL_BY_NAME["color"]
-    tint = block.get(row.name)
-    textured = row.name in available
-
-    def paint():
-        if mesh is not None and row.key in mesh:
-            return _node(builder, "mtlxgeompropvalue", "paint", "color3", geomprop=row.primvar)
-        if tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not textured):
-            return _node(builder, "mtlxconstant", "base_tint", "color3", value=tuple(tint[:3]))
-        return None
-
-    if not textured:
-        result, alpha = paint(), None
-    else:
-        channel = block["textures"][row.name]
-        blob = available[row.name]
-        rgba = bool(blob.get("alpha", True) and block.get("use_color_opacity_value", True))
-        image = _texture(builder, row, blob, channel, rgba)
-        alpha = None
-        if rgba:
-            alpha = _node(builder, "mtlxextract", "color_alpha", "color4", index=3,
-                          **{"in": image})
-            if _intensity(channel) != 1.0:
-                alpha = _combine(builder, "color_alpha_intensity", "default", 1.0, alpha,
-                                 _intensity(channel))
-            image = _node(builder, "mtlxconvert", "color_rgb", "color4color3", **{"in": image})
-        result = _layer(builder, row, image, channel, paint)
-    if result is not None:
-        _feed(shader, row.openpbr, result)
-    return result, alpha
-
-
-def _scalars(builder, shader, block, mesh, available, alpha=None):
-    """Each scalar from its vertex paint or material value and its texture layer (PROTOCOL 10)."""
-    for row in SCALARS:
-
-        def paint(row=row):
-            if mesh is not None and row.key in mesh:
-                return _node(builder, "mtlxgeompropvalue", row.name + "_paint",
-                             geomprop=row.primvar)
-            return float(block[row.name]) if row.name in block else None
-
-        if row.name in available:
-            channel = block["textures"][row.name]
-            source = _layer(builder, row, _texture(builder, row, available[row.name], channel),
-                            channel, paint)
-        else:
-            source = paint()
-        if row.name == "opacity" and alpha is not None:
-            source = alpha if _plain(source, 1.0) else _combine(
-                builder, "opacity_alpha", "default", source, alpha)
-        if source is not None:
-            _feed(shader, row.openpbr, source)
+def _specular(shader, block):
     if "refraction_ior" in block:
         _feed(shader, "specular_ior", float(block["refraction_ior"]))
     if "reflectance" in block:

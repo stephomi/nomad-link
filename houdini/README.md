@@ -31,8 +31,8 @@ The assets are prebuilt — nothing to compile.
    Use whichever version folder matches your Houdini.
 3. If step 1 put the folder anywhere other than `~/nomad-link-houdini`, open the
    copied `nomad_link.json` in a text editor and point `NOMAD_LINK` at it.
-4. Start Houdini. **Nomad Link In** and **Nomad Link Out** are in the SOP tab
-   menu.
+4. Start Houdini. **Nomad Link In** and **Nomad Link Out** are under **Nomad** in
+   the SOP tab menu, **Nomad Link Import** under **Nomad** in the LOP tab menu.
 
 That one file puts both the assets and the Python on Houdini's path; it copies
 nothing into your Houdini preferences.
@@ -70,7 +70,15 @@ replies to `request_selection` / `request_scene`. The same attributes travel
 back. The Out SOP sends n-gons as `face_format: "corners"` when Nomad advertises
 `ngon`, and fans them into triangles here otherwise.
 
-Both node types carry the same connection parameters, so you only connect once.
+**Nomad → Solaris.** *Nomad Link Import* (a LOP) puts the scene on a USD stage, with
+Nomad's materials as builders in the material library inside it. Its **Material**
+menu picks what they are built as: **MaterialX** (USD MaterialX Builders with
+OpenPBR, the default) or **Octane** (Octane Universal Materials). Octane reads only
+`displayColor` through MaterialX, so for Nomad's metal, roughness and opacity paint
+in Octane, choose Octane; its materials read the paint with Octane's vertex
+attribute nodes.
+
+Every node type carries the same connection parameters, so you only connect once.
 
 ## Conventions
 

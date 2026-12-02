@@ -379,8 +379,8 @@ def cook_import(lop):
 
 
 def sync_materials(lop):
-    """The Import LOP's MaterialX builders made, replaced or removed to match Nomad's materials."""
-    from . import builders, usd
+    """The Import LOP's material builders made, replaced or removed to match Nomad's materials."""
+    from . import builders, octane, usd
     library = lop.node("materials")
     link = client()
     if library is None or not link.meshes:
@@ -389,8 +389,12 @@ def sync_materials(lop):
     if _eval(lop, "importmaterials", 1):
         entries = [(path.rsplit("/", 1)[-1], block, textures, mesh) for _key, path, block, textures, mesh
                    in usd.material_entries(link, usd.material_keys(link), link.texture_file)]
+    engine = _eval(lop, "material", "materialx")
+    if engine == "octane" and not octane.available():
+        link.note("Octane is not loaded here, so the materials are MaterialX")
+        engine = "materialx"
     with hou.undos.disabler():
-        builders.sync(library, entries, _eval(lop, "scale", 1.0) or 1.0)
+        builders.sync(library, entries, _eval(lop, "scale", 1.0) or 1.0, engine)
 
 
 # -------------------------------------------------------------- Out SOP (write)

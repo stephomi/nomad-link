@@ -23,6 +23,7 @@ except ImportError:
 try:
     import hou  # noqa: F401
     MODULES.append("test_openpbr.py")
+    MODULES.append("test_octane.py")
     MODULES.append("test_houdini.py")
 except ImportError:
     print("no hou: skipping test_openpbr.py and test_houdini.py (run with hython to include them)\n")

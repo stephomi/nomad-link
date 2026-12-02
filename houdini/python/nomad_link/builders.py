@@ -5,34 +5,42 @@ import json
 import hou
 import voptoolutils
 
-from . import convert, openpbr
+from . import convert, octane, openpbr
 
 STAMP = "nomad_link_material"
 
 
-def stamp(block, textures, mesh, scale):
-    """What a builder is made from: the block, the painted channels, the texture files, the scale."""
+def _materialx(parent, name):
+    return voptoolutils._setupMtlXBuilderSubnet(destination_node=parent, name=name)
+
+
+ENGINES = {"materialx": (_materialx, openpbr.author), "octane": (octane.make, octane.author)}
+
+
+def stamp(block, textures, mesh, scale, engine="materialx"):
+    """What a builder is made from: block, painted channels, texture files, scale and engine."""
     painted = sorted(row.key for row in convert.CHANNELS
                      if row.key and mesh is not None and row.key in mesh)
     files = sorted(blob["path"] for blob in textures.values())
-    text = json.dumps([block, painted, files, scale], sort_keys=True, default=str)
+    text = json.dumps([block, painted, files, scale, engine], sort_keys=True, default=str)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
-def sync(library, entries, scale=1.0):
+def sync(library, entries, scale=1.0, engine="materialx"):
     """Make `library`'s Nomad builders match `entries` [(name, block, textures, mesh)]."""
+    make, author = ENGINES[engine]
     wanted = set()
     staging = None
     try:
         for name, block, textures, mesh in entries:
-            mark = stamp(block, textures, mesh, scale)
+            mark = stamp(block, textures, mesh, scale, engine)
             wanted.add(name)
             old = library.node(name)
             if old is not None and old.userData(STAMP) == mark:
                 continue
             staging = staging or _staging()
-            builder = voptoolutils._setupMtlXBuilderSubnet(destination_node=staging, name=name)
-            openpbr.author(builder, block, textures, mesh, scale)
+            builder = make(staging, name)
+            author(builder, block, textures, mesh, scale)
             builder.setUserData(STAMP, mark)
             if old is not None:
                 old.destroy()
