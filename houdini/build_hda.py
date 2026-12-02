@@ -188,6 +188,37 @@ def material_menu():
     return syncing(menu)
 
 
+def cache_folder():
+    # cause: the model could not leave Houdini (roadmap 10); also changes: File Cache wrapper parms
+    wrapper = [hidden(toggle("hardenbasename", "Harden Base Name on Save", True)),
+               hidden(toggle("loadfromdiskonsave", "Enable Load from Disk on Save", True)),
+               hidden(hou.MenuParmTemplate("filemethod", "File Path", ("constructed", "explicit"),
+                                           ("Constructed", "Explicit"), default_value=0))]
+    load = toggle("loadfromdisk", "Load from Disk", False,
+                  "Read the saved USD file instead of the live Nomad scene. Save to Disk turns "
+                  "this on.")
+    base_name = hou.StringParmTemplate("basename", "Base Name", 1, default_value=("$OS",))
+    base_name.setHelp("The file's name. Save to Disk replaces the expression with its value.")
+    base_dir = hou.StringParmTemplate("basedir", "Base Folder", 1, default_value=("$HIP/usd",),
+                                      string_type=hou.stringParmType.FileReference,
+                                      file_type=hou.fileType.Directory)
+    base_dir.setHelp("The folder the USD file is saved in.")
+    enable = hou.ToggleParmTemplate("enableversion", "", default_value=True)
+    enable.setJoinWithNext(True)
+    version = hou.IntParmTemplate("version", "Version", 1, default_value=(1,), min=1, max=10)
+    version.setHelp("A folder and file name part per version, so a new version keeps the old file.")
+    version.setConditional(hou.parmCondType.DisableWhen, "{ enableversion == 0 }")
+    return hou.FolderParmTemplate(
+        "cache", "Cache",
+        [load] + joined(button("execute", "Save to Disk", "cache_button",
+                               "Write the Nomad scene, with its materials, to a USD file "
+                               "and read it from there."),
+                        button("reload", "Reload", "cache_button", "Read the file again."))
+        + [base_name, base_dir, enable, version] + wrapper,
+        folder_type=hou.folderType.Tabs,
+    )
+
+
 def import_parm_group():
     """The Solaris side: the whole Nomad scene onto a stage."""
     group = hou.ParmTemplateGroup()
@@ -208,6 +239,7 @@ def import_parm_group():
            material_menu()],
         folder_type=hou.folderType.Tabs,
     ))
+    group.append(cache_folder())
     return group
 
 
@@ -217,12 +249,13 @@ def build_import(container):
         child.destroy()
     build = subnet.createNode("pythonscript", "build")
     build.parm("python").set("import nomad_link\nnomad_link.cook_import(hou.pwd())\n")
-    # cause: Nomad's materials had no node to open or edit; also changes: they come from builders
+    # cause: no material node to edit, no way to save the scene; also changes: builders, a file cache
     materials = build.createOutputNode("materiallibrary", "materials")
     materials.parm("matpathprefix").set("/nomad/Materials/")
     materials.parm("genpreviewshaders").set(0)
+    cache = materials.createOutputNode("filecache", "cache")
     output = subnet.createNode("output", "output0")
-    output.setInput(0, materials)
+    output.setInput(0, cache)
     output.setDisplayFlag(True)
     subnet.layoutChildren()
     return subnet, build
@@ -276,27 +309,24 @@ def build_out(container):
 
 
 def link_parms(node, names):
-    """Spare parms on the inner Python SOP that reference the asset's own parms.
-
-    Cook dependencies only follow parameters the cooking node evaluates, so the
-    Python SOP needs its own copies to recook when the asset's parms change.
-    """
+    """Inner parms referencing the asset's; menu-less spare copies where none, so it recooks."""
     definition = node.parent().type().definition()
     templates = definition.parmTemplateGroup()
     for name in names:
         template = templates.find(name)
         if template is None:
             continue
-        if isinstance(template, hou.StringParmTemplate):
-            template = hou.StringParmTemplate(name, template.label(), 1)  # drop the menu
-        node.addSpareParmTuple(template)
+        if node.parm(name) is None:
+            if isinstance(template, hou.StringParmTemplate):
+                template = hou.StringParmTemplate(name, template.label(), 1)
+            node.addSpareParmTuple(template)
         expression = 'chs("../%s")' % name if isinstance(template, hou.StringParmTemplate) \
             else 'ch("../%s")' % name
         node.parm(name).setExpression(expression, language=hou.exprLanguage.Hscript)
 
 
 def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_inputs,
-               events=None, editable=None):
+               events=None, editable=None, links=None):
     asset = subnet.createDigitalAsset(
         name=name,
         hda_file_name=HDA_FILE,
@@ -320,7 +350,8 @@ def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_i
     definition.addSection("Tools.shelf", TOOL % {
         "table": table.upper(), "submenu": TAB_SUBMENU, "module": table.lower() + "toolutils"})
     asset.allowEditingOfContents()
-    link_parms(asset.node(inner), linked)
+    for node_name, names in dict({inner: linked}, **(links or {})).items():
+        link_parms(asset.node(node_name), names)
     definition.updateFromNode(asset)
     asset.matchCurrentDefinition()
     return asset
@@ -345,7 +376,8 @@ def main():
     subnet, build = build_import(stage)
     make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
                ("scale", "importmaterials"), 0, 1,
-               events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials")
+               events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials",
+               links={"cache": ("loadfromdisk", "basename", "basedir", "enableversion", "version")})
 
     container.destroy()
     hou.hda.installFile(HDA_FILE)

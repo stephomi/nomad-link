@@ -170,6 +170,15 @@ def clear_button(kwargs):
     refresh_inputs()
 
 
+def cache_button(kwargs):
+    """Save to Disk and Reload through the File Cache LOP inside, with this LOP as its wrapper."""
+    cache = kwargs["node"].node("cache")
+    if kwargs["parm_name"] == "execute":
+        cache.hdaModule().saveToDisk(kwargs, cache)
+    else:
+        cache.parm("reload").pressButton()
+
+
 def get_selection(kwargs):
     client().request("request_selection")
 
