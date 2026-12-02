@@ -298,6 +298,14 @@ def uv_transform(channel):
     return translation, (scale[0], scale[1]), rotation
 
 
+def weld_uvs(corner_points, corner_uvs):
+    """(texcoords, corner_uv): one texcoord per distinct (point, uv), so only seams stay split."""
+    corner_uvs = numpy.asarray(corner_uvs, numpy.float32)
+    keys = numpy.column_stack((numpy.asarray(corner_points, numpy.float64), corner_uvs))
+    _keys, first, inverse = numpy.unique(keys, axis=0, return_index=True, return_inverse=True)
+    return corner_uvs[first], inverse.reshape(-1).astype(numpy.int32)
+
+
 def normal_scale(channel):
     """A normal channel's (x, y) strength; neg_y makes y negative, flipping the green axis."""
     factor = channel.get("factor")

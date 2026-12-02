@@ -487,13 +487,14 @@ def send_geometry(node, geo, request_id=""):
         attrib = geo.findVertexAttrib("uv") or geo.findPointAttrib("uv")
         if attrib is not None:
             size = attrib.size()
+            corner_points = numpy.array(geo.vertexIntAttribValues(VERTEX_POINT), numpy.int64)
             if attrib.type() == hou.attribType.Vertex:
                 raw = numpy.array(geo.vertexFloatAttribValues("uv"), numpy.float32).reshape(-1, size)
             else:
                 per_point = numpy.array(geo.pointFloatAttribValues("uv"), numpy.float32).reshape(-1, size)
-                raw = per_point[numpy.array(geo.vertexIntAttribValues(VERTEX_POINT), numpy.int64)]
-            texcoords = numpy.column_stack((raw[:, 0], 1.0 - raw[:, 1]))  # back to top-left v
-            corner_uv = numpy.arange(len(corners), dtype=numpy.int32)
+                raw = per_point[corner_points]
+            texcoords, corner_uv = convert.weld_uvs(
+                corner_points, numpy.column_stack((raw[:, 0], 1.0 - raw[:, 1])))  # top-left v
             if permutation is not None:
                 corner_uv = corner_uv[permutation]
 

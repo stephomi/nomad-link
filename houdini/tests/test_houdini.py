@@ -195,6 +195,18 @@ houdini_corners = [v.point().number() for v in out_geo.prims()[0].vertices()]
 check(back["corners"][:len(houdini_corners)].tolist() == houdini_corners[::-1],
       "winding flipped on the way out")
 
+node_out.setInput(0, box.createOutputNode("uvunwrap"))
+nomad.received[:] = []
+node_out.parm("send").pressButton()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "the unwrapped box is sent")
+header, binary = nomad.first("mesh_full")
+unwrapped = node_out.node("OUT").geometry()
+corner_total = sum(len(prim.vertices()) for prim in unwrapped.prims())
+check(len(unwrapped.points()) < header["texcoord_count"] < corner_total,
+      "uvs are welded but seams kept: %d uvs for %d points and %d corners"
+      % (header["texcoord_count"], len(unwrapped.points()), corner_total))
+node_out.setInput(0, box)
+
 # Nomad's own Get must be answered
 nomad.received[:] = []
 nomad.send({"type": "request_scene", "request_id": "req9"})

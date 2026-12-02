@@ -169,6 +169,25 @@ def test_uv_transform():
                          (0.4, 0.8)), "an offset alone does not flip v")
 
 
+def test_weld_uvs():
+    """Two quads on points 0-5 sharing the edge 1-4; seams and overlaps stay apart."""
+    points = numpy.array([0, 1, 4, 3, 1, 2, 5, 4])
+    flowing = numpy.array([[0, 0], [.5, 0], [.5, 1], [0, 1], [.5, 0], [1, 0], [1, 1], [.5, 1]], "f4")
+    texcoords, corner_uv = convert.weld_uvs(points, flowing)
+    check(len(texcoords) == 6, "the shared edge's corners share uvs: %d, not 8" % len(texcoords))
+    check(numpy.allclose(texcoords[corner_uv], flowing), "every corner keeps its own uv value")
+    check(corner_uv[1] == corner_uv[4] and corner_uv[2] == corner_uv[7],
+          "point 1's two corners, and point 4's, share one uv index each")
+    seam = flowing.copy()
+    seam[4:, 0] += 0.25
+    texcoords, corner_uv = convert.weld_uvs(points, seam)
+    check(len(texcoords) == 8 and corner_uv[1] != corner_uv[4], "a uv seam stays split")
+    stacked = numpy.array([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0], [1, 0], [1, 1], [0, 1]], "f4")
+    texcoords, corner_uv = convert.weld_uvs(points, stacked)
+    check(corner_uv[0] != corner_uv[4] and len(texcoords) == 8,
+          "equal uvs on different points stay apart (stacked islands)")
+
+
 def test_transform():
     matrix = list(convert.IDENTITY)
     matrix[12], matrix[13], matrix[14] = 5.0, 0.0, 0.0  # column-major translation
