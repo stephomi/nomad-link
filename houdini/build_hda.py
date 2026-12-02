@@ -188,37 +188,6 @@ def material_menu():
     return syncing(menu)
 
 
-def cache_folder():
-    # cause: the model could not leave Houdini (roadmap 10); also changes: File Cache wrapper parms
-    wrapper = [hidden(toggle("hardenbasename", "Harden Base Name on Save", True)),
-               hidden(toggle("loadfromdiskonsave", "Enable Load from Disk on Save", True)),
-               hidden(hou.MenuParmTemplate("filemethod", "File Path", ("constructed", "explicit"),
-                                           ("Constructed", "Explicit"), default_value=0))]
-    load = toggle("loadfromdisk", "Load from Disk", False,
-                  "Read the saved USD file instead of the live Nomad scene. Save to Disk turns "
-                  "this on.")
-    base_name = hou.StringParmTemplate("basename", "Base Name", 1, default_value=("$OS",))
-    base_name.setHelp("The file's name. Save to Disk replaces the expression with its value.")
-    base_dir = hou.StringParmTemplate("basedir", "Base Folder", 1, default_value=("$HIP/usd",),
-                                      string_type=hou.stringParmType.FileReference,
-                                      file_type=hou.fileType.Directory)
-    base_dir.setHelp("The folder the USD file is saved in.")
-    enable = hou.ToggleParmTemplate("enableversion", "", default_value=True)
-    enable.setJoinWithNext(True)
-    version = hou.IntParmTemplate("version", "Version", 1, default_value=(1,), min=1, max=10)
-    version.setHelp("A folder and file name part per version, so a new version keeps the old file.")
-    version.setConditional(hou.parmCondType.DisableWhen, "{ enableversion == 0 }")
-    return hou.FolderParmTemplate(
-        "cache", "Cache",
-        [load] + joined(button("execute", "Save to Disk", "cache_button",
-                               "Write the Nomad scene, with its materials, to a USD file "
-                               "and read it from there."),
-                        button("reload", "Reload", "cache_button", "Read the file again."))
-        + [base_name, base_dir, enable, version] + wrapper,
-        folder_type=hou.folderType.Tabs,
-    )
-
-
 def import_parm_group():
     """The Solaris side: the whole Nomad scene onto a stage."""
     group = hou.ParmTemplateGroup()
@@ -239,7 +208,6 @@ def import_parm_group():
            material_menu()],
         folder_type=hou.folderType.Tabs,
     ))
-    group.append(cache_folder())
     return group
 
 
@@ -254,14 +222,13 @@ def build_import(container):
     subnet = container.createNode("subnet", "nomad_link_import")
     for child in subnet.children():
         child.destroy()
-    # cause: no material node to edit, no way to save; also changes: library first ▸r/import-lop-cook
+    # cause: no material node to edit; also changes: library first ▸r/import-lop-cook
     materials = subnet.createNode("materiallibrary", "materials")
     materials.parm("matpathprefix").set("/nomad/Materials/")
     materials.parm("genpreviewshaders").set(0)
     build = scene_node(materials)
-    cache = build.createOutputNode("filecache", "cache")
     output = subnet.createNode("output", "output0")
-    output.setInput(0, cache)
+    output.setInput(0, build)
     output.setDisplayFlag(True)
     subnet.layoutChildren()
     return subnet, build
@@ -382,8 +349,7 @@ def main():
     subnet, build = build_import(stage)
     make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
                ("scale", "importmaterials"), 0, 1,
-               events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials",
-               links={"cache": ("loadfromdisk", "basename", "basedir", "enableversion", "version")})
+               events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials")
 
     container.destroy()
     hou.hda.installFile(HDA_FILE)

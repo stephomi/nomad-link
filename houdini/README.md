@@ -78,11 +78,7 @@ OpenPBR, the default) or **Octane** (Octane Universal Materials). Octane reads o
 in Octane, choose Octane; its materials read the paint with Octane's vertex
 attribute nodes.
 
-On its **Cache** tab, **Save to Disk** writes the scene with its materials to
-`$HIP/usd/<node name>/v1/<node name>_v1.usd`, through a File Cache LOP inside the node,
-and turns on **Load from Disk**: the node then reads that file, and Nomad's edits wait
-until you save again or turn Load from Disk off. Texture paths in the file are relative
-to it. Any Sublayer or Reference LOP, or another application, can open the file.
+To keep the scene as a USD file, put a File Cache LOP after the node.
 
 Every node type carries the same connection parameters, so you only connect once.
 

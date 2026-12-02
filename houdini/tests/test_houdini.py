@@ -238,7 +238,7 @@ nomad.send({"type": "camera_object", "link_id": "c1", "name": "Shot", "fov_y": 3
 check(wait(link, lambda: link.materials and link.lights and link.cameras),
       "the scene objects reach the cache")
 
-from pxr import Usd, UsdGeom, UsdShade  # noqa: E402
+from pxr import UsdGeom, UsdShade  # noqa: E402
 
 usd_stage = lop.stage()
 paths = [p.GetPath().pathString for p in usd_stage.Traverse()]
@@ -352,35 +352,8 @@ check(wait(link, lambda: roughness_is(0.6)),
       "Nomad's material change rebuilt the builder and reached the stage")
 
 check(lop.node("build").inputs() == (lop.node("materials"),)
-      and lop.node("cache").inputs() == (lop.node("build"),),
-      "materials, then the scene, then the File Cache: a mesh change does not recook the library")
-cache = lop.node("cache")
-check(cache.parm("basename").eval() == lop.name()
-      and cache.parm("basedir").eval() == hou.text.expandString("$HIP/usd"),
-      "the File Cache inside writes to $HIP/usd under the Import LOP's name")
-lop.parm("execute").pressButton()
-saved = os.path.join(hou.text.expandString("$HIP/usd"), lop.name(), "v1", lop.name() + "_v1.usd")
-check(os.path.isfile(saved), "Save to Disk wrote %s" % saved)
-check(lop.evalParm("loadfromdisk") == 1 and lop.parm("basename").unexpandedString() == lop.name(),
-      "and turned Load from Disk on and fixed the file name, as the File Cache LOP does")
-check(any(os.path.realpath(layer.realPath) == os.path.realpath(saved)
-          for layer in lop.stage().GetLayerStack()), "the stage now reads the file")
-on_disk = Usd.Stage.Open(saved)
-check(bool(on_disk.GetPrimAtPath("/nomad/Sculpt")) and bool(on_disk.GetPrimAtPath(material_path)),
-      "the file holds the mesh and its material")
-picture = next(UsdShade.Shader(p) for p in on_disk.Traverse()
-               if UsdShade.Shader(p) and UsdShade.Shader(p).GetIdAttr().Get() == "ND_image_color3")
-written = picture.GetInput("file").Get()
-check(not os.path.isabs(written.path) and os.path.isfile(written.resolvedPath),
-      "its texture path is relative to the file and resolves: %s" % written.path)
-nomad.send({"type": "material", "mesh_id": "m1", "material": {"roughness": 0.9}})
-check(wait(link, lambda: abs(lop.node("materials/Sculpt/OpenPBR").evalParm("specular_roughness") - 0.9) < 1e-6),
-      "a Nomad change still reaches the builder")
-check(roughness_is(0.6), "while Load from Disk is on the stage keeps the saved file")
-lop.parm("reload").pressButton()
-check(roughness_is(0.6), "Reload reads the same file")
-lop.parm("loadfromdisk").set(0)
-check(wait(link, lambda: roughness_is(0.9)), "Load from Disk off: the live Nomad scene again")
+      and lop.node("output0").inputs() == (lop.node("build"),),
+      "materials, then the scene: a mesh change does not recook the library")
 
 # Clear Cache: the cache is a session singleton, so a node cannot own its reset
 check(len(link.meshes) > 0 and len(link.textures) > 0, "there is something to clear")
