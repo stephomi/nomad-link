@@ -339,6 +339,9 @@ nomad.send({"type": "material", "mesh_id": "m1", "material": {"roughness": 0.6}}
 check(wait(link, lambda: roughness_is(0.6)),
       "Nomad's material change rebuilt the builder and reached the stage")
 
+check(lop.node("build").inputs() == (lop.node("materials"),)
+      and lop.node("cache").inputs() == (lop.node("build"),),
+      "materials, then the scene, then the File Cache: a mesh change does not recook the library")
 cache = lop.node("cache")
 check(cache.parm("basename").eval() == lop.name()
       and cache.parm("basedir").eval() == hou.text.expandString("$HIP/usd"),

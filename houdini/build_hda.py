@@ -243,17 +243,23 @@ def import_parm_group():
     return group
 
 
+def scene_node(source):
+    # python: no shipped LOP reads Nomad's Link socket
+    build = source.createOutputNode("pythonscript", "build")
+    build.parm("python").set("import nomad_link\nnomad_link.cook_import(hou.pwd())\n")
+    return build
+
+
 def build_import(container):
     subnet = container.createNode("subnet", "nomad_link_import")
     for child in subnet.children():
         child.destroy()
-    build = subnet.createNode("pythonscript", "build")
-    build.parm("python").set("import nomad_link\nnomad_link.cook_import(hou.pwd())\n")
-    # cause: no material node to edit, no way to save the scene; also changes: builders, a file cache
-    materials = build.createOutputNode("materiallibrary", "materials")
+    # cause: no material node to edit, no way to save; also changes: library first ▸r/import-lop-cook
+    materials = subnet.createNode("materiallibrary", "materials")
     materials.parm("matpathprefix").set("/nomad/Materials/")
     materials.parm("genpreviewshaders").set(0)
-    cache = materials.createOutputNode("filecache", "cache")
+    build = scene_node(materials)
+    cache = build.createOutputNode("filecache", "cache")
     output = subnet.createNode("output", "output0")
     output.setInput(0, cache)
     output.setDisplayFlag(True)
