@@ -231,7 +231,7 @@ def build_import(container):
     output.setInput(0, build)
     output.setDisplayFlag(True)
     subnet.layoutChildren()
-    return subnet, build
+    return subnet
 
 
 def wrangle(parent, name, class_index, snippet):
@@ -252,7 +252,7 @@ def build_in(container):
     output.setDisplayFlag(True)
     output.setRenderFlag(True)
     subnet.layoutChildren()
-    return subnet, build
+    return subnet
 
 
 def build_out(container):
@@ -278,28 +278,12 @@ def build_out(container):
     output.setDisplayFlag(True)
     output.setRenderFlag(True)
     subnet.layoutChildren()
-    return subnet, send
+    return subnet
 
 
-def link_parms(node, names):
-    """Inner parms referencing the asset's; menu-less spare copies where none, so it recooks."""
-    definition = node.parent().type().definition()
-    templates = definition.parmTemplateGroup()
-    for name in names:
-        template = templates.find(name)
-        if template is None:
-            continue
-        if node.parm(name) is None:
-            if isinstance(template, hou.StringParmTemplate):
-                template = hou.StringParmTemplate(name, template.label(), 1)
-            node.addSpareParmTuple(template)
-        expression = 'chs("../%s")' % name if isinstance(template, hou.StringParmTemplate) \
-            else 'ch("../%s")' % name
-        node.parm(name).setExpression(expression, language=hou.exprLanguage.Hscript)
-
-
-def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_inputs,
-               events=None, editable=None, links=None):
+def make_asset(subnet, name, label, parm_group, min_inputs, max_inputs, events=None,
+               editable=None):
+    # inner nodes read the asset's parms while cooking; ch() links lose a recook ▸r/parm-link-recook
     asset = subnet.createDigitalAsset(
         name=name,
         hda_file_name=HDA_FILE,
@@ -322,11 +306,6 @@ def make_asset(subnet, inner, name, label, parm_group, linked, min_inputs, max_i
     table = definition.nodeTypeCategory().name()
     definition.addSection("Tools.shelf", TOOL % {
         "table": table.upper(), "submenu": TAB_SUBMENU, "module": table.lower() + "toolutils"})
-    asset.allowEditingOfContents()
-    for node_name, names in dict({inner: linked}, **(links or {})).items():
-        link_parms(asset.node(node_name), names)
-    definition.updateFromNode(asset)
-    asset.matchCurrentDefinition()
     return asset
 
 
@@ -335,20 +314,11 @@ def main():
         os.makedirs(os.path.dirname(HDA_FILE))
     container = hou.node("/obj").createNode("geo", "nomad_link_build")
 
-    subnet, build = build_in(container)
-    make_asset(subnet, "build", "nomad_link_in", "Nomad Link In", in_parm_group(),
-               ("source", "applyxform", "reverse", "scale",
-                "importuv", "importcolor", "importgroups"), 0, 0)
-
-    subnet, send = build_out(container)
-    make_asset(subnet, "send", "nomad_link_out", "Nomad Link Out", out_parm_group(),
-               ("autosend", "applyxform", "reverse", "scale", "senduv", "sendcolor"), 1, 1,
+    make_asset(build_in(container), "nomad_link_in", "Nomad Link In", in_parm_group(), 0, 0)
+    make_asset(build_out(container), "nomad_link_out", "Nomad Link Out", out_parm_group(), 1, 1,
                events={"OnLoaded": OUT_ON_LOADED})
-
-    stage = hou.node("/stage")
-    subnet, build = build_import(stage)
-    make_asset(subnet, "build", "nomad_link_import", "Nomad Link Import", import_parm_group(),
-               ("scale", "importmaterials"), 0, 1,
+    make_asset(build_import(hou.node("/stage")), "nomad_link_import", "Nomad Link Import",
+               import_parm_group(), 0, 1,
                events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials")
 
     container.destroy()

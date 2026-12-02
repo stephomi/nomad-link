@@ -104,14 +104,6 @@ node_in.parm("host").set("")
 check(connected == [("", 48312), ("10.0.0.5", 48312)],
       "Connect finds Nomad on the network unless Use Custom Host is on: %s" % connected)
 
-inner = node_in.node("build")
-check(inner is not None and inner.parm("scale") is not None,
-      "the inner Python SOP got its spare parms")
-check(inner.parm("scale").expression() == 'ch("../scale")',
-      "spare parms reference the asset: %s" % inner.parm("scale").expression())
-check(node_in.node("build").parm("source").expression() == 'chs("../source")',
-      "string parms use chs()")
-
 check(len(node_in.geometry().points()) == 0, "In cooks empty while disconnected")
 
 nomad = MockNomad(PORT)
@@ -147,6 +139,13 @@ check(abs(geo.points()[0].attribValue("Cd")[2] - 0.6) < 0.01, "Cd values are rig
 check([p.attribValue("name") for p in geo.prims()] == ["Sculpt", "Sculpt"],
       "prim name attribute carries the Nomad object name")
 check([p.attribValue("nomad_face_group") for p in geo.prims()] == [0, 1], "face groups imported")
+
+with hou.undos.disabler():
+    node_in.parm("importgroups").set(0)
+    check(node_in.geometry().findPrimAttrib("nomad_face_group") is None,
+          "Import Face Groups off recooks the In SOP")
+    node_in.parm("importgroups").set(1)
+    check(node_in.geometry().findPrimAttrib("nomad_face_group") is not None, "and on again")
 
 # a live stroke: the SOP must follow without anyone touching it
 revision = link.revision
@@ -206,6 +205,17 @@ check(len(unwrapped.points()) < header["texcoord_count"] < corner_total,
       "uvs are welded but seams kept: %d uvs for %d points and %d corners"
       % (header["texcoord_count"], len(unwrapped.points()), corner_total))
 node_out.setInput(0, box)
+
+nomad.received[:] = []
+node_out.parm("autosend").set(1)
+node_out.geometry()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "Auto Send sends on a cook")
+nomad.received[:] = []
+node_out.parm("scale").set(2.0)
+node_out.geometry()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "and again when Scale changes")
+node_out.parm("autosend").set(0)
+node_out.parm("scale").set(1.0)
 
 # Nomad's own Get must be answered
 nomad.received[:] = []
