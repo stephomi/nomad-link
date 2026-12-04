@@ -810,7 +810,15 @@ sends one of each with `"live_sync": false`. Apply them even when the channel is
         "show_face_group": false,        // face-group colors overlay
         "show_masking": true,            // sculpt-mask tint
         "show_discard": true,            // cut the faces flagged hidden (§7.1)
+        "background_type": "gradient",   // environment | color | gradient
         "background_blur": 0.4,          // [0, 1], environment background
+        "background_exposure": 1.0,      // >= 0, environment background
+        "background_color": [0.066, 0.063, 0.061],      // linear RGB, color background
+        "background_gradient_type": "linear",           // linear | radial | sky
+        "background_gradient_angle": 0.0,               // degrees, linear only, 0 = vertical
+        "background_gradient_value": 0.0,               // [-1, 1], shifts the midpoint
+        "background_gradient_1": [0.066, 0.063, 0.061], // linear RGB: top, center (radial), zenith (sky)
+        "background_gradient_2": [0.004, 0.003, 0.003], // linear RGB: bottom, corners (radial), nadir (sky)
         "lights_enable": true            // scene lights on
     }
 }

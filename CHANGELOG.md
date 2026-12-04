@@ -2,6 +2,12 @@
 
 Every release publishes the section named after its version as the release notes.
 
+## 0.11.51
+
+- `shading_config` carries Nomad's background: `background_type` (environment, color or
+  gradient), `background_color`, `background_exposure`, and the gradient's
+  `background_gradient_type`, `_angle`, `_value`, `_1` (top) and `_2` (bottom).
+
 ## 0.11.50
 
 - The `hello` carries an optional `device_name`, the computer's name. Nomad lists a paired
