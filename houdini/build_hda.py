@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Build otls/nomad_link.hda (Nomad Link In + Nomad Link Out SOPs).
+"""Build otls/nomad_link.hda (Nomad Link In/Out SOPs, Import LOP, Post COP filter).
 
 Run once, from Houdini's Python Shell or from a terminal:
 
@@ -205,6 +205,10 @@ def scene_object_parms():
             toggle("importcameras", "Import Cameras", True, "Nomad's cameras as USD cameras."),
             toggle("importenv", "Import Environment", True,
                    "Nomad's environment as a Dome Light."),
+            toggle("importpost", "Import Post-Processing", True,
+                   "Nomad's post-processing (tone mapping, vignette, grain...) as a COP image "
+                   "filter on /Render/rendersettings, so the Karma viewport and renders match "
+                   "Nomad's look. View with an untonemapped sRGB display transform."),
             env_path, light_scale]
 
 
@@ -302,8 +306,125 @@ def build_out(container):
     return subnet
 
 
+# Nomad's post stack as a COP filter: husk and the Karma viewport run it from the Import
+# LOP's HoudiniImageFilterList. Nomad's own formulas are OpenCL ports (post/*.cl); its bloom
+# blur pyramid is rebuilt from stock Resample + Blur COPs. Kernel parms bind through the
+# OpenCL node's `bindings` multiparm: a spare parm of the same name is not read, and `val=`
+# in a #bind line makes it a constant.
+POST_DIR = os.path.join(HERE, "post")
+POST_PARMS = (  # name, label, components, default, min, max
+    ("exposure", "Exposure", 1, 1.0, 0.0, 10.0),
+    ("saturation", "Saturation", 1, 1.0, 0.0, 10.0),
+    ("contrast", "Contrast", 1, 0.0, -1.0, 1.0),
+    ("chromatic", "Chromatic Aberration", 1, 0.0, 0.0, 1.0),
+    ("sharpen", "Sharpness", 1, 0.0, 0.0, 1.0),
+    ("scanline", "Scanline", 1, 0.0, 0.0, 1.0),
+    ("spacing", "Scanline Spacing", 1, 1.0, 1.0, 3.0),
+    ("grain", "Grain", 1, 0.0, 0.0, 1.0),
+    ("vigsize", "Vignette Size", 1, 0.0, 0.0, 1.0),
+    ("vighard", "Vignette Hardness", 1, 0.5, 0.0, 1.0),
+    ("vigcolor", "Vignette Color", 3, 0.0, None, None),
+)
+BLOOM_PARMS = (
+    ("intensity", "Bloom Intensity", 1, 0.0, 0.0, 10.0),  # 0 skips the bloom branch
+    ("radius", "Bloom Radius", 1, 0.6, 0.0, 1.0),
+    ("threshold", "Bloom Threshold", 1, 0.25, 0.0, 5.0),
+    ("bloomcolor", "Bloom Color", 3, 1.0, None, None),
+)
+POST_MODES = (("-1", "sRGB Clip (Tone Off)"), ("0", "None"), ("1", "Kajiya"), ("2", "AgX"),
+              ("3", "ACES"), ("4", "Khronos (Nomad Post Off)"))
+# Nomad's bloomBlur levels (Composer::addGaussian, gaussian.frag): level i is the previous
+# one at half resolution through a binomial kernel, LEVEL min(i, 4). Sigma of each kernel,
+# times a per-level factor calibrated so the stock chain's impulse response matches a
+# simulation of Nomad's passes (phase averaged; 720/1080/2160 within 3% but the top level,
+# which is a few pixels across and 8% narrow).
+BLOOM_SIGMAS = (1.0, 1.2247, 1.3747, 1.5672, 1.6894)
+BLOOM_FIT = (0.633, 0.93, 0.958, 0.967, 0.99, 1.025, 1.0, 1.0, 1.0)
+
+
+def post_parm_group():
+    group = hou.ParmTemplateGroup()
+    group.append(hou.IntParmTemplate("mode", "Tone Mapping", 1, default_value=(4,),
+                                     menu_items=[m[0] for m in POST_MODES],
+                                     menu_labels=[m[1] for m in POST_MODES]))
+    for name, label, size, default, low, high in POST_PARMS + BLOOM_PARMS:
+        if size == 3:
+            group.append(hou.FloatParmTemplate(name, label, 3, default_value=(default,) * 3,
+                                               look=hou.parmLook.ColorSquare,
+                                               naming_scheme=hou.parmNamingScheme.RGBA))
+        else:
+            group.append(hou.FloatParmTemplate(name, label, 1, default_value=(default,),
+                                               min=low, max=high))
+    return group
+
+
+def opencl(parent, name, kernel_file, inputs, binds):
+    """An OpenCL COP running post/<kernel_file>, its parms bound to the asset's."""
+    node = parent.createNode("opencl", name)
+    with open(os.path.join(POST_DIR, kernel_file)) as handle:
+        node.parm("kernelcode").set(handle.read())
+    node.parm("inputs").set(len(inputs))
+    for index, (port, source) in enumerate(inputs, 1):
+        node.parm("input%d_name" % index).set(port)  # the kernel's #bind layer name
+        node.parm("input%d_type" % index).set("float4")
+        node.parm("input%d_optional" % index).set(False)
+        node.setInput(index - 1, source, 0)
+    node.parm("output1_type").set("float4")
+    node.parm("bindings").set(len(binds))
+    for index, (bind, size) in enumerate(binds, 1):
+        prefix = "bindings%d_" % index
+        node.parm(prefix + "name").set(bind)
+        node.parm(prefix + "type").set("float3" if size == 3 else "float")
+        if size == 3:
+            for axis, channel in enumerate("rgb", 1):
+                node.parm("%sv3val%d" % (prefix, axis)).setExpression('ch("../%s%s")' % (bind, channel))
+        else:
+            node.parm(prefix + "fval").setExpression('ch("../%s")' % bind)
+    return node
+
+
+def build_post(container):
+    subnet = container.createNode("subnet", "nomad_link_post")
+    source = [c for c in subnet.children() if c.type().name() == "input"][0]
+    outputs = [c for c in subnet.children() if c.type().name() == "output"][0]
+
+    extract = opencl(subnet, "bloom_extract", "bloom_extract.cl", [("src", source)], [("threshold", 1)])
+    mips, level = [], extract
+    for index, fit in enumerate(BLOOM_FIT):
+        half = subnet.createNode("resample", "bloom_down%d" % index)
+        half.setInput(0, level, 0)
+        half.parm("sizecontrol").set("pixel")
+        half.parm("basesize").set("input")
+        half.parmTuple("pixelsizescale").set((2, 2))
+        half.parm("filter").set("box")
+        level = subnet.createNode("blur", "bloom_blur%d" % index)
+        level.setInput(0, half, 0)
+        level.parm("filter").set("gaussian")
+        level.parm("units").set("pixels")
+        # the stock Gaussian's size is ~2.02 sigma (measured)
+        level.parm("size_pixel").set(BLOOM_SIGMAS[min(index, 4)] * fit / 0.494)
+        full = subnet.createNode("resample", "bloom_up%d" % index)
+        full.setInput(0, level, 0)
+        full.setInput(1, source, 0)
+        full.parm("basesize").set("input")
+        full.parm("filter").set("bilinear")
+        mips.append(full)
+    combine = opencl(subnet, "bloom_combine", "bloom_combine.cl",
+                     [("src", source)] + [("m%d" % i, mip) for i, mip in enumerate(mips)],
+                     [("intensity", 1), ("radius", 1), ("bloomcolor", 3)])
+    skip = subnet.createNode("switch", "bloom_on")
+    skip.setInput(0, source, 0)
+    skip.setInput(1, combine, 0)
+    skip.parm("input").setExpression('ch("../intensity") > 0')
+
+    kernel = opencl(subnet, "kernel", "nomad_post.cl", [("src", skip)],
+                    [("mode", 1)] + [(name, size) for name, _l, size, *_rest in POST_PARMS])
+    outputs.setInput(0, kernel, 0)
+    subnet.layoutChildren()
+    return subnet
+
 def make_asset(subnet, name, label, parm_group, min_inputs, max_inputs, events=None,
-               editable=None):
+               editable=None, submenu=TAB_SUBMENU):
     # inner nodes read the asset's parms while cooking; ch() links lose a recook ▸r/parm-link-recook
     asset = subnet.createDigitalAsset(
         name=name,
@@ -326,7 +447,7 @@ def make_asset(subnet, name, label, parm_group, min_inputs, max_inputs, events=N
     definition.setIcon("opdef:.?IconSVG")
     table = definition.nodeTypeCategory().name()
     definition.addSection("Tools.shelf", TOOL % {
-        "table": table.upper(), "submenu": TAB_SUBMENU, "module": table.lower() + "toolutils"})
+        "table": table.upper(), "submenu": submenu, "module": table.lower() + "toolutils"})
     return asset
 
 
@@ -341,6 +462,12 @@ def main():
     make_asset(build_import(hou.node("/stage")), "nomad_link_import", "Nomad Link Import",
                import_parm_group(), 0, 1,
                events={"OnCreated": IMPORT_SYNC, "OnLoaded": IMPORT_SYNC}, editable="materials")
+
+    copnet = hou.node("/img").createNode("copnet", "nomad_link_build")
+    # Filters/Post puts it in the Image Filter LOP's Add Filter menu
+    make_asset(build_post(copnet), "nomad_link_post", "Nomad Link Post", post_parm_group(), 1, 1,
+               submenu="Filters/Post")
+    copnet.destroy()
 
     container.destroy()
     hou.hda.installFile(HDA_FILE)

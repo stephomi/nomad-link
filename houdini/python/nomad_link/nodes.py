@@ -161,7 +161,8 @@ def disconnect_button(kwargs):
 def enable_sync(kwargs):
     """Turn on every live channel Nomad is currently withholding."""
     client().set_session(live_sync=True, sync_objects=True, sync_lights=True,
-                         sync_materials=True, sync_cameras=True)
+                         sync_materials=True, sync_cameras=True, sync_shading=True,
+                         sync_postprocess=True)
 
 
 def clear_button(kwargs):
@@ -373,6 +374,7 @@ def cook_import(lop):
         import_lights=bool(_eval(lop, "importlights", 1)),
         import_cameras=bool(_eval(lop, "importcameras", 1)),
         import_environment=bool(_eval(lop, "importenv", 1)),
+        import_postprocess=bool(_eval(lop, "importpost", 1)),
         environment_path=_eval(lop, "envpath", "") or "",
         light_scale=_eval(lop, "lightscale", 1.0),
         material_style="bind",

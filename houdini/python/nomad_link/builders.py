@@ -31,6 +31,9 @@ def sync(library, entries, scale=1.0, engine="materialx"):
     make, author = ENGINES[engine]
     wanted = set()
     staging = None
+    # moveNodesTo selects what it moves and makes it current, and the network editor
+    # follows the current node down into the library: put the user's selection back
+    selected = hou.selectedNodes()
     try:
         for name, block, textures, mesh in entries:
             mark = stamp(block, textures, mesh, scale, engine)
@@ -51,6 +54,17 @@ def sync(library, entries, scale=1.0, engine="materialx"):
     finally:
         if staging is not None:
             staging.destroy()
+        _restore_selection(selected)
+
+
+def _restore_selection(selected):
+    if [node.path() for node in hou.selectedNodes()] == [node.path() for node in selected]:
+        return
+    hou.clearAllSelected()
+    for node in selected:
+        node.setSelected(True)
+    if selected:
+        selected[-1].setCurrent(True)
 
 
 def _staging():

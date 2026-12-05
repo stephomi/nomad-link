@@ -60,13 +60,14 @@ def clear():
 
 
 def sync_all():
-    """Ask Nomad to stream every channel: objects, lights, materials, cameras.
+    """Ask Nomad to stream every channel: objects, lights, materials, cameras, display.
 
     Nomad ships with sync_lights and sync_materials off, so light and material
     edits only appear on an explicit Get Scene until this is set.
     """
     client().set_session(live_sync=True, sync_objects=True, sync_lights=True,
-                         sync_materials=True, sync_cameras=True)
+                         sync_materials=True, sync_cameras=True, sync_shading=True,
+                         sync_postprocess=True)
     return "asked Nomad to enable every sync channel"
 
 

@@ -52,6 +52,8 @@ CAPABILITIES = [
     "camera_object",
     "texture",
     "shading_config",
+    "postprocess_config",  # becomes a COP filter list (usd.author_postprocess)
+    "asset",          # environment images by content id (PROTOCOL 10.3); matcaps are ignored
 ]
 
 _client = None
@@ -156,7 +158,7 @@ class Client:
         self.textures = {}        # texture_id -> {"name": ..., "path": ...} on disk
         self.textures_folder = None
         self.display = {}         # shading_config settings (legacy internal name)
-        self.postprocess = {}     # cached if received; Houdini does not advertise it
+        self.postprocess = {}     # postprocess_config settings
         self.working_camera = {}  # newest `camera` message: Nomad's own viewport
         self.revision = 0         # bumped whenever the cache changes
         self.log = []
@@ -527,12 +529,19 @@ class Client:
             self.working_camera = header  # newest wins, older pending ones are stale
         elif kind == "shading_config":
             self.display.update(header.get("shading", {}))
+            # Nomad names its built-in HDRIs but serves the pixels only on request
+            environment_id = self.display.get("environment_id")
+            if environment_id and environment_id not in self.textures:
+                self.request_asset("environments", environment_id)
             self._touch()
         elif kind == "postprocess_config":
             self.postprocess.update(header.get("postprocess", {}))
             self._touch()
         elif kind == "texture":
             self._store_texture(header, binary)
+        elif kind == "asset" and header.get("collection") == "environments":
+            self._store_texture({"texture_id": header.get("asset_id", ""),
+                                 "name": header.get("name", "")}, binary)
         elif kind == "mesh_ack":
             path = self._pending_acks.pop(header.get("request_id", ""), None)
             if path and self._nodes():
@@ -598,6 +607,12 @@ class Client:
             return
         self._requested_textures.add(texture_id)
         self.defer({"type": "request_texture", "texture_id": texture_id})
+
+    def request_asset(self, collection, asset_id):
+        if asset_id in self._requested_textures:
+            return
+        self._requested_textures.add(asset_id)
+        self.defer({"type": "request_asset", "collection": collection, "asset_id": asset_id})
 
     def defer(self, header):
         """Hold a request until the transfer is quiet.
@@ -666,7 +681,7 @@ class Client:
             return
         name = os.path.basename(str(header.get("name", "")))  # untrusted: basename only
         extension = os.path.splitext(name)[1].lower() or ".png"
-        if extension not in (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".tga", ".webp"):
+        if extension not in (".png", ".jpg", ".jpeg", ".exr", ".hdr", ".tif", ".tiff", ".tga", ".webp"):
             extension = ".png"
         digest = hashlib.sha1(str(texture_id).encode("utf-8")).hexdigest()
         path = os.path.join(texture_cache(), digest + extension)

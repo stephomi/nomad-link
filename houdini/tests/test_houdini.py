@@ -236,6 +236,7 @@ lop = hou.node("/stage").createNode("nomad_link_import")
 check(lop.parm("material").eval() == "materialx" and lop.parm("material").menuItems() == ("materialx", "octane"),
       "the Import LOP builds MaterialX by default and offers Octane")
 
+lop.setCurrent(True, clear_all_selected=True)  # the user is looking at the LOP
 nomad.send({"type": "material", "mesh_id": "m1", "material": {
     "color": [0.8, 0.1, 0.1], "roughness": 0.35, "metalness": 0.0}})
 nomad.send({"type": "light", "link_id": "l1", "name": "Key", "light_type": "spot",
@@ -280,6 +281,8 @@ def roughness_is(expected):
 
 check(wait(link, lambda: roughness_is(0.35)),
       "material values reached USD, through the builder in the LOP's materials library")
+check([n.path() for n in hou.selectedNodes()] == [lop.path()] and lop.isCurrent(),
+      "building materials leaves the user's selection on the LOP, not inside the library")
 check(lop.node("materials/Sculpt/OpenPBR") is not None,
       "the material is a USD MaterialX Builder with an OpenPBR Surface inside the LOP")
 check(bool(UsdShade.Material(lop.stage().GetPrimAtPath(material_path))
@@ -315,6 +318,36 @@ check(dome_file is not None and dome_file.path == os.path.join(hdri_folder, "stu
       "Environment Search Path finds the HDRI Nomad names")
 lop.parm("envpath").set("")
 shutil.rmtree(hdri_folder, ignore_errors=True)
+
+
+def dome_prim():
+    return lop.stage().GetPrimAtPath("/nomad/Environment")
+
+
+check(UsdGeom.Imageable(dome_prim()).GetVisibilityAttr().Get() == "invisible",
+      "with no image the dome is hidden rather than a uniform white light")
+
+# a built-in HDRI by id: Nomad serves it only on request_asset (PROTOCOL 10.3)
+HDR = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81"
+nomad.send({"type": "shading_config", "shading": {"environment_name": "studio_small_06_1k.hdr",
+                                                  "environment_id": "e2e0000000000001"}})
+check(wait(link, lambda: any(h.get("type") == "request_asset" and h.get("asset_id") == "e2e0000000000001"
+                             and h.get("collection") == "environments"
+                             for h, _ in nomad.received), 14.0),
+      "an unseen environment_id is fetched with request_asset")
+nomad.send({"type": "asset", "collection": "environments", "asset_id": "e2e0000000000001",
+            "name": "studio_small_06_1k.hdr", "binary_size": len(HDR)}, HDR)
+
+
+def dome_image():
+    asset = UsdLux.DomeLight(dome_prim()).GetTextureFileAttr().Get()
+    return asset.path if asset else ""
+
+
+check(wait(link, lambda: dome_image().endswith(".hdr") and open(dome_image(), "rb").read() == HDR),
+      "the dome reads the HDRI Nomad sent, byte for byte: %s" % dome_image())
+check(UsdGeom.Imageable(dome_prim()).GetVisibilityAttr().Get() != "invisible",
+      "with its image the dome is visible")
 
 nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
             "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
@@ -426,6 +459,26 @@ check(nomad.first("mesh_full")[0]["mesh_id"] != "nomad_side_id",
       "the copy sends as a new mesh rather than over the original")
 check(copy.evalParm("meshid") == "", "its inherited id was cleared")
 check(node_out.evalParm("meshid") == "nomad_side_id", "the original's id is untouched")
+
+# the Post COP is Nomad's compose/final shaders: Khronos rolls a 1.63 highlight off to 0.946
+copnet = hou.node("/img").createNode("copnet")
+flat = copnet.createNode("constant")
+flat.parm("signature").set("f4")
+flat.parmTuple("f4").set((1.6316, 1.6316, 1.6316, 1.0))
+post = copnet.createNode("nomad_link_post")
+post.setInput(0, flat, 0)
+khronos = post.layer().bufferIndexV4(0, 0)
+check(not post.errors() and abs(khronos[0] - 0.9463) < 1e-3 and khronos[3] == 1.0,
+      "Nomad's post-off look (Khronos) on a 1.63 highlight: %.4f" % khronos[0])
+post.parm("mode").set(-1)
+check(abs(post.layer().bufferIndexV4(0, 0)[0] - 1.0) < 1e-6, "tone mapping off clips at 1")
+post.parm("mode").set(0)
+post.parm("threshold").set(0.25)
+post.parm("intensity").set(1.0)
+bloomed = post.layer().bufferIndexV4(0, 0)[0]
+check(not post.errors() and bloomed > 1.0 - 1e-6,
+      "bloom runs (stock Resample + Blur pyramid) and only adds light: %.4f" % bloomed)
+copnet.destroy()
 
 link.disconnect()
 for folder in scene_folders:

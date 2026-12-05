@@ -14,11 +14,12 @@ Note there is no winding flip here, unlike the SOP path: USD's default
 
 Nothing here touches hou -- it takes a stage and the client's cache.
 """
+import functools
 import math
 import os
 
 import numpy
-from pxr import Gf, Sdf, Tf, UsdGeom, UsdLux, UsdShade, Vt
+from pxr import Gf, Sdf, Tf, UsdGeom, UsdLux, UsdRender, UsdShade, Vt
 
 from . import convert
 
@@ -62,7 +63,8 @@ def unique_child(parent_path, name, taken):
 
 
 def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_lights=True,
-                 import_cameras=True, import_environment=True, light_scale=1.0,
+                 import_cameras=True, import_environment=True, import_postprocess=True,
+                 light_scale=1.0,
                  material_style="bind", environment_path="", place=None):
     """Write everything the client has cached onto `stage`. Returns prim paths."""
     UsdGeom.Xform.Define(stage, ROOT)
@@ -107,6 +109,14 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
                                   light_scale=light_scale, search_path=environment_path)
         if dome is not None:
             written.append(dome.GetPath().pathString)
+        background = author_background(stage, display, dome)
+        if background is not None:
+            written.append(background.GetPath().pathString)
+
+    if import_postprocess:
+        filters = author_postprocess(stage, getattr(cache, "postprocess", {}))
+        if filters is not None:
+            written.append(filters.GetPath().pathString)
 
     children = {}
     for link_id, (_kind, entry) in entries.items():
@@ -507,9 +517,9 @@ ENVIRONMENT_KEYS = {
     "exposure": ("environment_exposure", "env_exposure"),
     "rotation": ("environment_rotation", "env_rotation", "env_rotate",
                  "env_orientation", "env_angle"),
-    # Legacy display_config could point at the texture cache. Current custom
-    # environments use asset blobs, which this bridge does not advertise yet.
-    "texture": ("env_texture_id", "env_texture", "env_image", "env_map"),
+    # environment_id is an asset blob (PROTOCOL 10.3) the client fetches into the
+    # texture cache; the env_* keys are legacy display_config pointers into it.
+    "texture": ("environment_id", "env_texture_id", "env_texture", "env_image", "env_map"),
     "name": ("environment_name", "env_name", "env_preset", "env_id"),
     "enable": ("environment_enable", "env_enable", "env_visible", "show_env"),
     "blur": ("background_blur",),
@@ -555,21 +565,20 @@ def author_environment(stage, display, textures, light_scale=1.0, search_path=""
     _key, texture_id = environment_value(display, "texture")
     blob = textures.get(texture_id) if texture_id else None
     _key, name = environment_value(display, "name")
-    if blob is not None:
-        dome.CreateTextureFileAttr(blob["path"])
-    else:
-        found = find_hdri(name, search_path)
-        if found:
-            dome.CreateTextureFileAttr(found)
+    image = blob["path"] if blob is not None else find_hdri(name, search_path)
+    if image:
+        dome.CreateTextureFileAttr(image)
     dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
 
     _key, rotation = environment_value(display, "rotation")
-    if rotation:
-        # Nomad rotates the environment about up (+Y); USD wants an xform op
-        UsdGeom.Xformable(prim).AddRotateYOp().Set(float(rotation))
+    # Nomad puts the image centre at -Z (PROTOCOL 10.1), Karma's latlong dome at +Z: a half
+    # turn, measured. Nomad's rotation turns the image right-handed about +Y, as USD's does.
+    UsdGeom.Xformable(prim).AddRotateYOp().Set(180.0 + float(rotation or 0.0))
 
     _key, enabled = environment_value(display, "enable")
-    if enabled is not None and not enabled:
+    # without its image a dome lights everything uniform white at full intensity,
+    # nothing like Nomad; Nomad names its built-in HDRIs but never sends them
+    if (enabled is not None and not enabled) or not image:
         UsdGeom.Imageable(prim).CreateVisibilityAttr(UsdGeom.Tokens.invisible)
 
     # keep the whole environment block: the key names are Nomad's, not the spec's,
@@ -582,14 +591,228 @@ def author_environment(stage, display, textures, light_scale=1.0, search_path=""
     return dome
 
 
+# ----------------------------------------------------------------- background
+
+def author_background(stage, display, environment=None):
+    """Nomad's background (PROTOCOL 10.1, 0.11.51) as a dome only the camera sees.
+
+    Diffuse and specular 0 keep it out of the lighting, which stays with the
+    environment dome; karma:light:renderlightgeo shows it to the camera. Linear and
+    radial gradients are screen-space in Nomad; a dome is world-space, so both
+    become the top-to-bottom gradient around the horizon, exact for a level camera.
+    """
+    kind = display.get("background_type")
+    if kind not in ("environment", "color", "gradient"):
+        return None
+    dome = UsdLux.DomeLight.Define(stage, ROOT + "/Background")
+    dome.CreateDiffuseAttr(0.0)
+    dome.CreateSpecularAttr(0.0)
+    dome.GetPrim().CreateAttribute("karma:light:renderlightgeo", Sdf.ValueTypeNames.Bool).Set(True)
+    dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
+    if kind == "environment":
+        image = environment.GetTextureFileAttr().Get() if environment else None
+        if not image:
+            UsdGeom.Imageable(dome.GetPrim()).CreateVisibilityAttr(UsdGeom.Tokens.invisible)
+            return dome
+        dome.CreateTextureFileAttr(image)
+        dome.CreateExposureAttr(math.log(max(float(display.get("background_exposure", 1.0)), 1e-12), 2.0))
+        _key, rotation = environment_value(display, "rotation")
+        UsdGeom.Xformable(dome.GetPrim()).AddRotateYOp().Set(180.0 + float(rotation or 0.0))
+    elif kind == "color":
+        dome.CreateColorAttr(Gf.Vec3f(*[float(v) for v in display.get("background_color", (0, 0, 0))[:3]]))
+    else:
+        dome.CreateTextureFileAttr(gradient_image(display.get("background_gradient_1", (0, 0, 0)),
+                                                  display.get("background_gradient_2", (0, 0, 0)),
+                                                  float(display.get("background_gradient_value", 0.0))))
+    return dome
+
+
+def gradient_image(top, bottom, value=0.0, rows=256):
+    """A latlong .hdr of Nomad's sky gradient (shaders/composer/gradient.frag): m = 0.5 - 0.5 y
+    from zenith (top) to nadir (bottom), bent by shiftValue, colours mixed in Oklab.
+    Named by its content, so an unchanged gradient is not rewritten."""
+    import hashlib
+    import tempfile
+    key = hashlib.sha1(repr(([float(c) for c in top[:3]], [float(c) for c in bottom[:3]],
+                             round(value, 6), rows, 2)).encode()).hexdigest()
+    folder = os.path.join(tempfile.gettempdir(), "nomad_link_backgrounds")
+    path = os.path.join(folder, key + ".hdr")
+    if os.path.exists(path):
+        return path
+    os.makedirs(folder, exist_ok=True)
+    theta = (numpy.arange(rows) + 0.5) / rows * math.pi          # 0 at the zenith
+    m = 0.5 - 0.5 * numpy.cos(theta)
+    if value > 0.0:
+        m = m ** (1.0 / max(1e-5, 1.0 - value))
+    elif value < 0.0:
+        m = 1.0 - (1.0 - m) ** (1.0 / max(1e-5, 1.0 + value))
+    a, b = _oklab(numpy.array(top[:3], "f8")), _oklab(numpy.array(bottom[:3], "f8"))
+    colours = _from_oklab(a + (b - a) * m[:, None])
+    width = 8
+    with open(path + ".tmp", "wb") as handle:
+        handle.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y %d +X %d\n" % (rows, width))
+        for colour in colours:
+            handle.write(_rgbe(colour) * width)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+_LMS = numpy.array([[0.4122214708, 0.5363325363, 0.0514459929],
+                    [0.2119034982, 0.6806995451, 0.1073969566],
+                    [0.0883024619, 0.2817188376, 0.6299787005]])
+_LAB = numpy.array([[0.2104542553, 0.7936177850, -0.0040720468],
+                    [1.9779984951, -2.4285922050, 0.4505937099],
+                    [0.0259040371, 0.7827717662, -0.8086757660]])
+
+
+def _oklab(rgb):
+    return _LAB @ numpy.cbrt(_LMS @ rgb)
+
+
+def _from_oklab(lab):
+    return (numpy.linalg.inv(_LMS) @ (numpy.linalg.inv(_LAB) @ lab.T) ** 3).T
+
+
+def _rgbe(colour):
+    peak = float(max(colour))
+    if peak < 1e-32:
+        return bytes(4)
+    mantissa, exponent = math.frexp(peak)
+    factor = mantissa * 256.0 / peak
+    return bytes([int(max(c, 0.0) * factor) for c in colour] + [exponent + 128])
+
+
+# ------------------------------------------------------------ post-processing
+
+# Nomad's post stack runs as the nomad_link_post COP (otls/nomad_link.hda, kernel in
+# post/nomad_post.cl) inside a HoudiniImageFilterList, which husk applies to renders and
+# the Karma viewport applies live. A Karma Render Settings LOP downstream declares
+# husk:orderedImageFilters without targets, so the targets authored here survive it.
+POST_LIST = "/Render/ImageFilter/NomadPost"
+POST_FILTER = POST_LIST + "/post"
+RENDER_SETTINGS = "/Render/rendersettings"   # the Karma Render Settings LOP's default
+POST_TONE_MODES = {"none": 0, "kajiya": 1, "agx": 2, "aces": 3}
+
+
+def post_parms(post):
+    """nomad_link_post parameter values for a postprocess_config dict (PROTOCOL 10.1)."""
+    def on(name):
+        return bool(post.get("postprocess_%s_enable" % name, False))
+
+    def value(name, default):
+        return float(post.get("postprocess_" + name, default))
+
+    parms = {"mode": 4, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
+             "sharpen": 0.0, "scanline": 0.0, "spacing": 1.0, "grain": 0.0, "vigsize": 0.0,
+             "vighard": 0.5, "vigcolor": (0.0, 0.0, 0.0), "intensity": 0.0, "radius": 0.6,
+             "threshold": 0.25, "bloomcolor": (1.0, 1.0, 1.0)}
+    if not post.get("postprocess_enable", False):
+        return parms  # Nomad's preview path: Khronos PBR Neutral straight on the shading
+    parms["mode"] = -1  # post on, tone off: plain sRGB, clipped
+    if on("tone"):
+        parms["mode"] = POST_TONE_MODES.get(str(post.get("postprocess_tone_mapping", "agx")), 0)
+        parms["exposure"] = value("tone_exposure", 1.0)
+        parms["saturation"] = value("tone_saturation", 1.0)
+        parms["contrast"] = value("tone_contrast", 0.0)
+    if on("bloom"):
+        parms["intensity"] = value("bloom_intensity", 1.0)
+        parms["radius"] = value("bloom_radius", 0.6)
+        parms["threshold"] = value("bloom_threshold", 0.25)
+        parms["bloomcolor"] = tuple(float(c) for c in post.get("postprocess_bloom_color",
+                                                                (1.0, 1.0, 1.0))[:3])
+    if on("chromatic"):
+        parms["chromatic"] = value("chromatic_factor", 0.5)
+    if on("sharpness"):
+        parms["sharpen"] = value("sharpness_factor", 0.5)
+    if on("scanline"):
+        parms["scanline"] = value("scanline_factor", 1.0)
+        parms["spacing"] = value("scanline_spacing", 1.0)
+    if on("grain"):
+        parms["grain"] = value("grain_factor", 0.25)
+    if on("vignette"):
+        parms["vigsize"] = value("vignette_size", 0.5)
+        parms["vighard"] = value("vignette_hardness", 0.5)
+        parms["vigcolor"] = tuple(float(c) for c in post.get("postprocess_vignette_color",
+                                                              (0.0, 0.0, 0.0))[:3])
+    return parms
+
+
+def author_postprocess(stage, post):
+    """Nomad's postprocess_config as a COP filter list on the render settings, or None."""
+    if not post:
+        return None  # nothing received: leave the image alone
+    names = Sdf.ValueTypeNames
+    uniform = Sdf.VariabilityUniform
+    filters = stage.DefinePrim(POST_LIST, "HoudiniImageFilterList")
+    filters.CreateAttribute("AOVs", names.Token, False, uniform).Set("list")
+    filters.CreateAttribute("AOVlist", names.StringArray, False, uniform).Set(["C"])  # beauty only
+    for scope, aov in (("depthscope", "depth"), ("albedoscope", "albedo"), ("normalscope", "N")):
+        filters.CreateAttribute(scope, names.String, False, uniform).Set(aov)
+    post_filter = stage.DefinePrim(POST_FILTER, "HoudiniImageFilter")
+    post_filter.CreateAttribute("type", names.String, False, uniform).Set("nomad_link_post")
+    post_filter.CreateAttribute("bypass", names.Bool, False, uniform).Set(False)
+    for name, parm in post_parms(post).items():
+        if name == "mode":
+            post_filter.CreateAttribute("filterparm:mode", names.Int, True).Set(int(parm))
+        elif name in ("vigcolor", "bloomcolor"):
+            post_filter.CreateAttribute("filterparm:" + name, names.Float3, True).Set(Gf.Vec3f(*parm))
+        else:
+            post_filter.CreateAttribute("filterparm:" + name, names.Float, True).Set(float(parm))
+    filters.CreateRelationship("orderedFilters").SetTargets([post_filter.GetPath()])
+    settings = stage.GetPrimAtPath(RENDER_SETTINGS)
+    if not settings or not settings.IsA(UsdRender.Settings):
+        settings = UsdRender.Settings.Define(stage, RENDER_SETTINGS).GetPrim()
+    settings.CreateRelationship("husk:orderedImageFilters").SetTargets([filters.GetPath()])
+    return filters
+
+
 # ---------------------------------------------------------------------- light
+
+# Nomad's diffuse is albedo x light x attenuation x N.L with no 1/pi ("our diffuse is not
+# divided by PI", shaders/shading/lighting.glsl), attenuation 1/d^2 for point and spot,
+# 1 for the sun. But its light uniform is colour x intensity / pi (Uniform::updateLights),
+# which cancels Karma's 1/pi diffuse: the intensities carry over as they are.
+NOMAD_TO_KARMA = 1.0
+
+
+@functools.lru_cache(maxsize=256)
+def spot_shaping(outer, softness):
+    """Karma (softness, focus) that best fits Nomad's spot falloff inside a half-angle cone.
+
+    Both put the inner cone at (1 - softness) x outer, but Nomad's ramp is x^2 of the linear
+    cosine ramp (Filament) while Karma's is a smoothstep times cos^focus (measured against
+    renders, rms 0.005). Grid search, weighted by solid angle; no IES, so nothing to rebake.
+    """
+    softness = min(max(softness, 0.0), 1.0)
+    if outer <= 0.0 or softness <= 0.0:
+        return softness, 0.0
+    theta = numpy.linspace(0.0, outer, 96)
+    cos = numpy.cos(theta)
+    weight = numpy.sin(theta) + 1e-3
+    cos_outer = math.cos(outer)
+
+    def ramp(soft):
+        span = max(math.cos((1.0 - soft) * outer) - cos_outer, 1e-9)
+        return numpy.clip((cos - cos_outer) / span, 0.0, 1.0)
+
+    target = ramp(softness) ** 2
+    softs = numpy.linspace(0.0, 1.0, 41)
+    focuses = numpy.concatenate(([0.0], numpy.geomspace(0.5, 2000.0, 60)))
+    x = numpy.stack([ramp(s) for s in softs])[:, None, :]
+    karma = x * x * (3.0 - 2.0 * x) * cos[None, None, :] ** focuses[None, :, None]
+    error = (((karma - target) ** 2) * weight).sum(-1)
+    i, j = numpy.unravel_index(error.argmin(), error.shape)
+    return float(softs[i]), float(focuses[j])
+
 
 def author_light(stage, path, light, scale=1.0, light_scale=1.0, matrix_values=None):
     kind = str(light.get("light_type", "point")).lower()
     if kind in ("directional", "sun"):
         prim = UsdLux.DistantLight.Define(stage, path)
         prim.CreateAngleAttr(math.degrees(float(light.get("angle", 0.0))))
-        intensity = float(light.get("intensity", 1.0))
+        # Nomad's angle only softens shadows; unnormalized, a 15 degree sun is 4 stops dimmer
+        prim.CreateNormalizeAttr(True)
+        intensity = float(light.get("intensity", 1.0)) * NOMAD_TO_KARMA
     elif kind == "area":  # legacy: area was removed from the protocol in 0.11.38
         prim = UsdLux.RectLight.Define(stage, path)
         prim.CreateWidthAttr(float(light.get("size", 1.0)) * scale or 1.0)
@@ -600,15 +823,25 @@ def author_light(stage, path, light, scale=1.0, light_scale=1.0, matrix_values=N
         intensity = float(light.get("factor", 1.0))
     else:  # POINT and SPOT are both sphere lights; SPOT adds a cone
         prim = UsdLux.SphereLight.Define(stage, path)
-        prim.CreateRadiusAttr(float(light.get("size", 0.0)) * scale)
-        prim.CreateTreatAsPointAttr(float(light.get("size", 0.0)) <= 0.0)
-        intensity = float(light.get("power", 1.0))
+        # a path tracer casts a spot's cone from every point of its sphere, widening the
+        # pool (Nomad's 3.1-unit spot: 1.7x) and brightening it; Nomad casts from the centre
+        size = 0.0 if kind == "spot" else float(light.get("size", 0.0))
+        prim.CreateRadiusAttr(size * scale)
+        prim.CreateTreatAsPointAttr(size <= 0.0)
+        # positions are scaled, so 1/d^2 needs scale^2 back; a sized light is Nomad's
+        # energy-conserving sphere, which a normalized Karma sphere matches at 4x (measured)
+        intensity = float(light.get("power", 1.0)) * NOMAD_TO_KARMA * scale * scale
+        if size > 0.0:
+            prim.CreateNormalizeAttr(True)
+            intensity *= 4.0
         if kind == "spot":
             shaping = UsdLux.ShapingAPI.Apply(prim.GetPrim())
             # Nomad sends the full outer cone; USD wants the half angle
             shaping.CreateShapingConeAngleAttr(math.degrees(float(light.get("spot_angle", 0.785))) / 2.0)
-            softness = float(light.get("spot_softness", 0.5))
+            outer = float(light.get("spot_angle", 0.785)) / 2.0
+            softness, focus = spot_shaping(outer, float(light.get("spot_softness", 0.5)))
             shaping.CreateShapingConeSoftnessAttr(softness)
+            shaping.CreateShapingFocusAttr(focus)
 
     prim.CreateIntensityAttr(intensity * light_scale)
     colour = light.get("color")

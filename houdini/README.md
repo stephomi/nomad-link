@@ -77,9 +77,20 @@ OpenPBR, the default) or **Octane** (Octane Universal Materials). Octane reads o
 `displayColor` through MaterialX, so for Nomad's metal, roughness and opacity paint
 in Octane, choose Octane; its materials read the paint with Octane's vertex
 attribute nodes. **Import Lights**, **Import Cameras** and **Import Environment**,
-all on by default, bring Nomad's lights, cameras and environment (as a Dome Light).
-Nomad names its built-in environment images without sending them, so point
-**Environment Search Path** at a folder that holds them.
+all on by default, bring Nomad's lights, cameras and environment (as a Dome Light,
+plus its background as a camera-only dome). The environment image is fetched from
+Nomad; **Environment Search Path** is the fallback for a Nomad that does not serve it.
+
+**Import Post-Processing** (on by default) turns Nomad's post settings into a COP
+image filter, the **Nomad Link Post** COP, on `/Render/rendersettings`. husk applies
+it to renders and the Karma viewport applies it live: tone mapping (including the
+Khronos curve Nomad uses while its post-processing is off), exposure, saturation,
+contrast, bloom, chromatic aberration, sharpness, scanlines, grain and vignette. Nomad's
+formulas are OpenCL ports; its bloom blur pyramid is rebuilt from stock Resample and
+Blur COPs calibrated against it. View the result through an untonemapped sRGB display
+transform, since the filter already ends in Nomad's display look. Colour curves are not
+carried yet; depth of field and ambient occlusion are Karma's own. Render settings at another path need the
+`/Render/ImageFilter/NomadPost` list added to their COP Image Filter Lists.
 
 To keep the scene as a USD file, put a File Cache LOP after the node.
 
