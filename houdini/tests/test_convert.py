@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Codec round trips. Runs outside Houdini: python3 tests/test_convert.py"""
+import math
 import os
 import sys
 
@@ -125,6 +126,66 @@ def test_delta():
     check(numpy.allclose(mesh["positions"][0], CUBE_POINTS[0]), "untouched vertices are untouched")
     check(not convert.apply_delta(mesh, {"count": 1, "vertex_count": 99}, b""),
           "delta on mismatched topology is refused")
+
+    # a colour section on a mesh with no colour array: refused whole, nothing written
+    colour = numpy.zeros(4, "u1").tobytes()
+    applied = convert.apply_delta(mesh, {
+        "count": 1, "vertex_count": 8, "index_offset": 0, "position_offset": 4,
+        "color_offset": 16}, numpy.array([0], "<u4").tobytes() + moved[0].tobytes() + colour)
+    check(not applied and numpy.allclose(mesh["positions"][0], CUBE_POINTS[0]),
+          "a delta the cache cannot take is refused before any section is written")
+
+
+def test_topology_validation():
+    for corners, what in (([0, 1, 2, 9], "a corner past the last vertex"),
+                          ([0, 1, 2], "sizes that do not add up to the corners")):
+        header, binary = convert.encode_mesh(
+            mesh_id="m", geometry_id="g", name="bad", positions=CUBE_POINTS[:4],
+            sizes=numpy.array([4], "i4"), corners=numpy.array(corners, "i4"), ngon=True)
+        try:
+            convert.decode_mesh(header, binary)
+        except ValueError:
+            check(True, "decode rejects %s" % what)
+        else:
+            check(False, "decode accepted %s" % what)
+
+
+def test_uv_transform():
+    """Against Nomad's own mapping (T + Rz(-r).S.uv, v down), not the formula itself."""
+    tx, ty, sx, sy, r = 0.1, 0.25, 2.0, 0.5, 0.4
+    translation, scale, rotation = convert.uv_transform(
+        {"offset": [tx, ty], "scale": [sx, sy], "rotation": r})
+    for u, v in ((0.3, 0.8), (0.9, 0.1)):
+        nu, nv = sx * u, sy * (1.0 - v)  # into Nomad's v-down space, scaled
+        expected = (tx + math.cos(r) * nu + math.sin(r) * nv,
+                    1.0 - (ty - math.sin(r) * nu + math.cos(r) * nv))
+        au, av = scale[0] * u, scale[1] * v  # ours: scale, turn by +rotation, translate
+        got = (math.cos(rotation) * au - math.sin(rotation) * av + translation[0],
+               math.sin(rotation) * au + math.cos(rotation) * av + translation[1])
+        check(numpy.allclose(got, expected), "uv (%.1f, %.1f) maps as Nomad's: %s vs %s"
+              % (u, v, got, expected))
+    translation, scale, _r = convert.uv_transform({"offset": [0.1, 0.0]})
+    check(numpy.allclose((0.3 * scale[0] + translation[0], 0.8 * scale[1] + translation[1]),
+                         (0.4, 0.8)), "an offset alone does not flip v")
+
+
+def test_weld_uvs():
+    """Two quads on points 0-5 sharing the edge 1-4; seams and overlaps stay apart."""
+    points = numpy.array([0, 1, 4, 3, 1, 2, 5, 4])
+    flowing = numpy.array([[0, 0], [.5, 0], [.5, 1], [0, 1], [.5, 0], [1, 0], [1, 1], [.5, 1]], "f4")
+    texcoords, corner_uv = convert.weld_uvs(points, flowing)
+    check(len(texcoords) == 6, "the shared edge's corners share uvs: %d, not 8" % len(texcoords))
+    check(numpy.allclose(texcoords[corner_uv], flowing), "every corner keeps its own uv value")
+    check(corner_uv[1] == corner_uv[4] and corner_uv[2] == corner_uv[7],
+          "point 1's two corners, and point 4's, share one uv index each")
+    seam = flowing.copy()
+    seam[4:, 0] += 0.25
+    texcoords, corner_uv = convert.weld_uvs(points, seam)
+    check(len(texcoords) == 8 and corner_uv[1] != corner_uv[4], "a uv seam stays split")
+    stacked = numpy.array([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0], [1, 0], [1, 1], [0, 1]], "f4")
+    texcoords, corner_uv = convert.weld_uvs(points, stacked)
+    check(corner_uv[0] != corner_uv[4] and len(texcoords) == 8,
+          "equal uvs on different points stay apart (stacked islands)")
 
 
 def test_transform():

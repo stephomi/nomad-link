@@ -6,6 +6,7 @@
 Needs pxr, so it runs under hython (or any USD-enabled interpreter), but it
 does not need hou -- the authoring module only takes a stage and a cache.
 """
+import math
 import os
 import sys
 
@@ -128,11 +129,37 @@ shaping = UsdLux.ShapingAPI(spot.GetPrim())
 check(abs(shaping.GetShapingConeAngleAttr().Get() - 28.6478) < 0.01,
       "the full cone angle became USD's half angle: %.3f"
       % shaping.GetShapingConeAngleAttr().Get())
-check(abs(spot.GetIntensityAttr().Get() - 40.0) < 1e-6, "power -> intensity")
-check(abs(spot.GetRadiusAttr().Get() - 0.5) < 1e-6, "size -> radius")
+check(abs(spot.GetIntensityAttr().Get() - 40.0) < 1e-4,
+      "power x pi -> intensity: Nomad's diffuse has no 1/pi, Karma's does")
+check(spot.GetRadiusAttr().Get() == 0.0 and spot.GetTreatAsPointAttr().Get(),
+      "a spot casts its cone from a point, as Nomad does: size would widen the pool")
+check(numpy.allclose((shaping.GetShapingConeSoftnessAttr().Get(), shaping.GetShapingFocusAttr().Get()),
+                     usd.spot_shaping(0.5, 0.25), rtol=1e-5),
+      "the spot's softness and focus come from the fit")
+check(usd.spot_shaping(0.5, 0.0) == (0.0, 0.0), "a hard spot stays hard, no focus")
+
+
+def nomad_vs_karma(outer, soft):
+    """rms between Nomad's x^2 ramp and Karma's smoothstep x cos^focus, as fitted."""
+    karma_soft, focus = usd.spot_shaping(outer, soft)
+    theta = numpy.linspace(0.0, outer, 200)
+    cos, co = numpy.cos(theta), math.cos(outer)
+    ramp = lambda s: numpy.clip((cos - co) / (math.cos((1 - s) * outer) - co), 0, 1)  # noqa: E731
+    x = ramp(karma_soft)
+    return float(numpy.sqrt(((x * x * (3 - 2 * x) * cos ** focus - ramp(soft) ** 2) ** 2).mean()))
+
+
+# Matt's 14.85 degree softness-1 spot: unfitted the pool's 50% radius was 2.66, Nomad's 2.03
+check(nomad_vs_karma(math.radians(14.85), 1.0) < 0.02 and nomad_vs_karma(0.5, 0.5) < 0.06,
+      "fitted Karma falloff tracks Nomad's: %.4f %.4f"
+      % (nomad_vs_karma(math.radians(14.85), 1.0), nomad_vs_karma(0.5, 0.5)))
 
 sun = UsdLux.DistantLight(stage.GetPrimAtPath("/nomad/Sun"))
 check(bool(sun), "SUN became a DistantLight")
+check(abs(sun.GetIntensityAttr().Get() - cache.lights["l2"].get("intensity", 1.0)) < 1e-4,
+      "sun intensity x pi")
+check(sun.GetNormalizeAttr().Get() is True,
+      "the sun is normalized, so its angle softens shadows without dimming it")
 check(abs(sun.GetAngleAttr().Get() - 2.8648) < 0.01, "sun angular size in degrees")
 check(sun.GetEnableColorTemperatureAttr().Get() is True, "kelvin enabled")
 check(abs(sun.GetColorTemperatureAttr().Get() - 5200) < 1e-6, "kelvin value")
@@ -243,7 +270,7 @@ class DisplayCache(Cache):
         self.display = display
 
 
-env_cache = DisplayCache({"env_intensity": 2.5, "env_rotation": 1.5708,
+env_cache = DisplayCache({"env_intensity": 2.5, "env_rotation": 90.0,
                           "env_texture_id": "envtex", "background_blur": 0.4,
                           "shader_type": 1, "pp_bloom_enable": True})
 # the current protocol keys; exposure is a linear multiplier
@@ -260,8 +287,9 @@ check(dome.GetTextureFileAttr().Get().path.endswith("studio.hdr"),
       "the environment texture is referenced when Nomad sends the blob")
 check(dome.GetTextureFormatAttr().Get() == "latlong", "latlong, as Nomad's environments are")
 rotation = UsdGeom.Xformable(dome.GetPrim()).GetOrderedXformOps()
-check(rotation and abs(rotation[0].Get() - 90.0) < 0.01,
-      "radians became degrees about Y: %s" % (rotation[0].Get() if rotation else None))
+check(rotation and abs(rotation[0].Get() - 270.0) < 0.01,
+      "the rotation is degrees about Y, plus the half turn from Nomad's -Z centre to Karma's +Z: %s"
+      % (rotation[0].Get() if rotation else None))
 kept = dome.GetPrim().GetCustomDataByKey("nomad:environment")
 check(kept and "background_blur" in kept and "shader_type" not in kept,
       "the environment block is kept, postprocess settings are not")
@@ -280,6 +308,8 @@ check(abs(real.GetExposureAttr().Get() + 1.0) < 1e-6,
       "environment_exposure converts from a linear multiplier to USD stops")
 check(abs(real.GetIntensityAttr().Get() - 1.0) < 1e-6, "intensity stays at 1 with no env_intensity")
 check(not real.GetTextureFileAttr().Get(), "no texture without a search path: Nomad only names it")
+check(UsdGeom.Imageable(real.GetPrim()).GetVisibilityAttr().Get() == "invisible",
+      "a dome without its image is hidden, not a uniform white light")
 check(real.GetPrim().GetCustomDataByKey("nomad:environment")["environment_name"]
       == "museum_of_ethnography_1k.hdr", "the HDRI name is kept so it can be found later")
 
@@ -293,11 +323,109 @@ usd.author_scene(found_stage, DisplayCache(dict(REAL_ENV)), material_style="prev
 found = UsdLux.DomeLight(found_stage.GetPrimAtPath("/nomad/Environment"))
 check(found.GetTextureFileAttr().Get().path.endswith("museum_of_ethnography_1k.hdr"),
       "the named HDRI is picked up from the search path")
+check(UsdGeom.Imageable(found.GetPrim()).GetVisibilityAttr().Get() != "invisible",
+      "a dome with its image is visible")
 
 disabled = DisplayCache(dict(REAL_ENV, environment_enable=False))
 off_stage = Usd.Stage.CreateInMemory()
 usd.author_scene(off_stage, disabled, material_style="preview")
 check(UsdGeom.Imageable(off_stage.GetPrimAtPath("/nomad/Environment")).GetVisibilityAttr().Get()
       == "invisible", "environment_enable False hides the dome")
+
+grouped = convert.decode_mesh(*convert.encode_mesh(
+    mesh_id="fg", geometry_id="fg", name="Groups", positions=numpy.zeros((5, 3), "f4"),
+    sizes=numpy.array([4, 3], "i4"), corners=numpy.array([0, 1, 2, 3, 1, 4, 2], "i4"),
+    face_group=numpy.array([0, 1], "i4"), face_group_names=("Group 1", "Group_1"),
+    face_hidden=numpy.array([0, 1], "i4"), ngon=True))
+group_stage = Usd.Stage.CreateInMemory()
+geom = usd.author_mesh(group_stage, "/Groups", grouped)
+subsets = UsdGeom.Subset.GetAllGeomSubsets(geom)
+check(sorted(list(s.GetIndicesAttr().Get()) for s in subsets) == [[0], [1]],
+      "two groups with one identifier keep a subset each: %s" % [s.GetPath() for s in subsets])
+check(list(geom.GetHoleIndicesAttr().Get()) == [1], "the hidden face is a hole")
+
+light_stage = Usd.Stage.CreateInMemory()
+usd.author_light(light_stage, "/Warm", {"light_type": "point", "color": [1.0, 0.0, 0.0],
+                                        "use_kelvin": True, "kelvin": 3000.0,
+                                        "world_matrix": list(convert.IDENTITY)})
+warm = UsdLux.SphereLight(light_stage.GetPrimAtPath("/Warm"))
+check(not warm.GetColorAttr().HasAuthoredValue() and warm.GetEnableColorTemperatureAttr().Get(),
+      "a kelvin light authors its temperature and no colour on top")
+
+# ---- background (0.11.51): a dome only the camera sees
+def background_of(extra, environment_path=""):
+    bg_stage = Usd.Stage.CreateInMemory()
+    usd.author_scene(bg_stage, DisplayCache(dict(REAL_ENV, **extra)), material_style="preview",
+                     environment_path=environment_path)
+    return UsdLux.DomeLight(bg_stage.GetPrimAtPath("/nomad/Background"))
+
+
+check(not background_of({}), "no background dome from a Nomad that does not send background_type")
+flat = background_of({"background_type": "color", "background_color": [0.2, 0.3, 0.4]})
+check(flat and tuple(round(v, 3) for v in flat.GetColorAttr().Get()) == (0.2, 0.3, 0.4)
+      and not flat.GetTextureFileAttr().Get(), "a color background is that colour, untextured")
+check(flat.GetDiffuseAttr().Get() == 0.0 and flat.GetSpecularAttr().Get() == 0.0
+      and flat.GetPrim().GetAttribute("karma:light:renderlightgeo").Get() is True,
+      "the background is seen by the camera and lights nothing")
+ramp = background_of({"background_type": "gradient", "background_gradient_type": "sky",
+                      "background_gradient_1": [1.0, 0.5, 0.25], "background_gradient_2": [0.0, 0.0, 0.5]})
+ramp_file = ramp.GetTextureFileAttr().Get().path
+data = open(ramp_file, "rb").read()
+header_end = data.index(b"+X 8\n") + len(b"+X 8\n")
+pixels = data[header_end:]
+
+
+def decode(pixel):
+    return [round(c * 2.0 ** (pixel[3] - 136), 2) for c in pixel[:3]]
+
+
+check(data.startswith(b"#?RADIANCE") and len(pixels) == 256 * 8 * 4,
+      "a gradient background is a generated latlong .hdr: %s" % ramp_file)
+check(decode(pixels[:4]) == [1.0, 0.5, 0.25] and decode(pixels[-4:]) == [0.0, 0.0, 0.5],
+      "top row is gradient_1, bottom row gradient_2: %s %s" % (decode(pixels[:4]), decode(pixels[-4:])))
+check(usd.gradient_image([1.0, 0.5, 0.25], [0.0, 0.0, 0.5]) == ramp_file,
+      "an unchanged gradient reuses its file")
+hidden = background_of({"background_type": "environment"})
+check(UsdGeom.Imageable(hidden.GetPrim()).GetVisibilityAttr().Get() == "invisible",
+      "an environment background without its image is hidden")
+shown = background_of({"background_type": "environment", "background_exposure": 2.0}, folder)
+check(shown.GetTextureFileAttr().Get().path.endswith("museum_of_ethnography_1k.hdr")
+      and abs(shown.GetExposureAttr().Get() - 1.0) < 1e-6,
+      "an environment background shows the HDRI at background_exposure, in stops")
+check(abs(UsdGeom.Xformable(shown.GetPrim()).GetOrderedXformOps()[0].Get() - 180.0) < 1e-6,
+      "and turned like the lighting dome")
+
+
+# post-processing: one COP filter list on the render settings, nothing when Nomad sent none
+post_stage = Usd.Stage.CreateInMemory()
+check(usd.author_postprocess(post_stage, {}) is None and not post_stage.GetPrimAtPath("/Render"),
+      "no postprocess_config, no filter: the image is left alone")
+check(usd.post_parms({"postprocess_enable": False, "postprocess_vignette_enable": True})["mode"] == 4
+      and usd.post_parms({"postprocess_enable": False, "postprocess_vignette_enable": True})["vigsize"] == 0.0,
+      "post off is Nomad's preview look: Khronos tone mapping and no effects")
+check(usd.post_parms({"postprocess_enable": True})["mode"] == -1,
+      "post on with tone mapping off is a plain sRGB clip")
+graded = {"postprocess_enable": True, "postprocess_tone_enable": True, "postprocess_tone_mapping": "aces",
+          "postprocess_tone_exposure": 2.0, "postprocess_vignette_enable": True,
+          "postprocess_vignette_size": 0.3, "postprocess_vignette_color": [0.1, 0.2, 0.3],
+          "postprocess_grain_enable": False, "postprocess_grain_factor": 0.9}
+filters = usd.author_postprocess(post_stage, graded)
+post_filter = post_stage.GetPrimAtPath(usd.POST_FILTER)
+check(filters.GetTypeName() == "HoudiniImageFilterList"
+      and post_filter.GetAttribute("type").Get() == "nomad_link_post",
+      "the filter list holds the nomad_link_post COP")
+check(post_filter.GetAttribute("filterparm:mode").Get() == 3
+      and post_filter.GetAttribute("filterparm:exposure").Get() == 2.0
+      and post_filter.GetAttribute("filterparm:grain").Get() == 0.0
+      and tuple(round(c, 3) for c in post_filter.GetAttribute("filterparm:vigcolor").Get()) == (0.1, 0.2, 0.3),
+      "enabled effects carry Nomad's values, disabled ones are zero")
+bloomed = usd.post_parms({"postprocess_enable": True, "postprocess_bloom_enable": True,
+                          "postprocess_bloom_intensity": 3.0, "postprocess_bloom_color": [1.0, 0.5, 0.0]})
+check(bloomed["intensity"] == 3.0 and bloomed["bloomcolor"] == (1.0, 0.5, 0.0)
+      and usd.post_parms({"postprocess_enable": True})["intensity"] == 0.0,
+      "bloom carries its intensity and colour; off, its intensity is 0, which skips the branch")
+check(post_stage.GetPrimAtPath(usd.RENDER_SETTINGS).GetRelationship("husk:orderedImageFilters").GetTargets()
+      == [filters.GetPath()] and filters.GetAttribute("AOVlist").Get() == ["C"],
+      "the render settings run it, on the beauty only")
 
 print("\nenvironment ok")
