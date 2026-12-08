@@ -100,7 +100,7 @@ if image_nodes:
 # --- light
 spot = bpy.data.objects["Spot"]
 check("light object", spot.type == "LIGHT" and spot.data.type == "SPOT")
-check("light power", abs(spot.data.energy - 42.0) < 1e-5, spot.data.energy)
+check("light power (Nomad power x 4 pi watts)", abs(spot.data.energy - 42.0 * addon.POWER_TO_WATTS) < 1e-3, spot.data.energy)
 check("spot angle", abs(spot.data.spot_size - 0.8) < 1e-5, spot.data.spot_size)
 check("light color", all(abs(a - b) < 1e-5 for a, b in zip(spot.data.color, (1.0, 0.5, 0.25))))
 # nomad (0,0,5) -> blender (0,-5,0); lights map as world geometry, no mesh conjugation

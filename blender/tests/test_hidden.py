@@ -34,4 +34,18 @@ print("  ok    hidden imported+hidden by default" if ok1 else f"  FAIL default {
 ok2 = bpy.data.objects["GhostChild"].hide_get()
 print("  ok    visibility cascades: child of hidden group is hidden" if ok2 else "  FAIL cascade")
 os.remove(FIX)
-sys.exit(0 if ok1 and ok2 else 1)
+
+# the live wire: a group's own flag hides its subtree; the child keeps reporting its own flag
+bpy.ops.wm.read_factory_settings(use_empty=True)
+group = bpy.data.objects.new("G", None)
+child = bpy.data.objects.new("C", bpy.data.meshes.new("C"))
+for obj in (group, child):
+    bpy.context.scene.collection.objects.link(obj)
+child.parent = group
+addon.apply_object_state(child, {"visible": True})
+addon.apply_object_state(group, {"visible": False})
+ok3 = child.hide_get() and addon.reported_visible(child) and not addon.reported_visible(group)
+addon.apply_object_state(group, {"visible": True})
+ok3 = ok3 and not child.hide_get()
+print("  ok    live: hidden group hides its subtree" if ok3 else "  FAIL live cascade")
+sys.exit(0 if ok1 and ok2 and ok3 else 1)

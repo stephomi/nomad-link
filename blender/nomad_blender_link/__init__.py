@@ -18,7 +18,7 @@ from bpy.app.handlers import persistent
 from bpy_extras.io_utils import ExportHelper
 from mathutils import Matrix, Vector
 
-from . import nom_file
+from . import nom_file, post
 from .transport import Connection, discover, DEFAULT_CAPABILITIES
 
 
@@ -58,7 +58,8 @@ TO_BLENDER = TO_NOMAD.inverted()
 connection = Connection(
     client_name="Blender",
     capabilities=DEFAULT_CAPABILITIES
-    + ["texture", "asset", "shading_config", "ngon", "hierarchy", "scene_batch"],
+    + ["texture", "asset", "shading_config", "ngon", "hierarchy", "scene_batch"]
+    + (["postprocess_config"] if post.supported() else []),  # node-group compositor: 5.0
 )
 pending_objects = {}
 pending_transfers = []
@@ -342,6 +343,7 @@ def resolve_deferred_parents():
             continue
         deferred_parents.pop(link_id, None)
         set_parent_keep_world(obj, parent)
+        cascade_visibility(obj)
 
 
 def apply_object_transform(obj, header):
@@ -1130,10 +1132,17 @@ def make_material(mesh, header, has_color, has_roughness, has_metalness, link_id
     shader.inputs["Metallic"].default_value = float(settings.get("metalness", 0.0))
     shader.inputs["Alpha"].default_value = float(settings.get("opacity", 1.0))
     shader.inputs["IOR"].default_value = float(settings.get("refraction_ior", 1.45))
-    shader.inputs["Subsurface Weight"].default_value = (
-        1.0 if settings.get("material_type") == "subsurface" else 0.0
-    )
-    shader.inputs["Subsurface Scale"].default_value = max(float(settings.get("subsurface_depth", 1.0)), 0.0)
+    # Nomad's subsurface reads about twice as strong as Principled's at the same weight
+    # (matched by eye, as the Houdini bridge's OpenPBR mapping); its colour is a bleed-through
+    # tint, which becomes the per-channel radius; a negative depth means auto, by magnitude
+    subsurface = settings.get("material_type") == "subsurface"
+    weight = max(0.0, min(1.0, float(settings.get("translucency_factor", 1.0))))
+    shader.inputs["Subsurface Weight"].default_value = weight * SUBSURFACE_WEIGHT if subsurface else 0.0
+    depth = abs(float(settings.get("subsurface_depth", 0.15))) or 0.15
+    shader.inputs["Subsurface Scale"].default_value = depth * SUBSURFACE_SCALE
+    tint = [max(0.0, float(value)) for value in (settings.get("subsurface_color") or (1.0, 0.2, 0.1))[:3]]
+    peak = max(tint) or 1.0
+    shader.inputs["Subsurface Radius"].default_value = tuple(value / peak for value in tint)
     material.node_tree.links.new(shader.outputs["BSDF"], output.inputs["Surface"])
 
     # vertex paint attributes, created on first use; a pending blob keeps its attribute
@@ -1931,7 +1940,7 @@ def material_settings(obj, has_color, has_roughness, has_metalness, store=None):
         "metalness": metalness,
         "material_type": material_type,
         "refraction_ior": float(shader_input(shader, "IOR", 1.45)),
-        "subsurface_depth": float(shader_input(shader, "Subsurface Scale", 1.0)),
+        "subsurface_depth": float(shader_input(shader, "Subsurface Scale", 0.015)) / SUBSURFACE_SCALE,
         # a bare _value (no _auto) is an explicit set; Blender always has a definite answer
         "smooth_shading_value": any(polygon.use_smooth for polygon in obj.data.polygons),
     }
@@ -2256,7 +2265,7 @@ def encode_mesh(obj, mesh, live, include_material, replace_topology):
     header["coordinate_system"] = "nomad_y_up"
     header["world_matrix"] = matrix_to_columns(matrix)
     header["smooth_shading"] = any(polygon.use_smooth for polygon in mesh.polygons)
-    header["visible"] = obj.visible_get()
+    header["visible"] = reported_visible(obj)
     header["locked"] = obj.hide_select
     header["live_sync"] = live
     header["replace_topology"] = replace_topology
@@ -2400,7 +2409,7 @@ def object_state(obj):
         "link_id": link_id,
         "name": obj.name,
         # effective viewport visibility: eye icon + monitor icon + collection state
-        "visible": obj.visible_get(),
+        "visible": reported_visible(obj),
         # Nomad's object lock = Blender's selectability lock
         "locked": obj.hide_select,
         # "" is the root; child_index is advisory and Blender has no sibling order to report
@@ -2467,6 +2476,17 @@ def kelvin_to_rgb(kelvin):
 
 # Nomad names its light types; Blender has no environment light, so one round-tripped from
 # Nomad rides an AREA light plus the custom property written on receive
+# Nomad lights a point or spot as power / pi / d^2 into a diffuse without 1/pi
+# (Uniform::updateLights, shaders/shading/lighting.glsl): Blender's watts spread over the
+# sphere, 4 pi less (measured in Cycles: 12.61). Suns match as they are (1.001).
+POWER_TO_WATTS = 4.0 * math.pi
+SUBSURFACE_WEIGHT = 0.5
+# Nomad's profile is colour x depth (PostProcess::updateScatterProfiles), but its screen-space
+# Burley truncates at that radius; a Blender random walk takes it as a whole mean free path
+# and spreads far wider. 0.1 matched by eye (matt).
+SUBSURFACE_SCALE = 0.1
+OWN_VISIBLE = "nomad_visible"  # the node's own Nomad flag; shown = own and every ancestor's
+
 NOMAD_LIGHT_TYPES = {"SUN": "directional", "POINT": "point", "SPOT": "spot"}
 BLENDER_LIGHT_TYPES = {"directional": "SUN", "point": "POINT", "spot": "SPOT"}
 
@@ -2487,11 +2507,14 @@ def light_settings(obj):
         header["spot_softness"] = data.spot_blend
     if data.type == "SUN":
         header["angle"] = data.angle
-    if data.type in {"POINT", "SPOT"}:
+    if data.type == "POINT":  # a spot arrives at size 0 (apply_light_properties): Nomad keeps its own
         header["size"] = data.radius if hasattr(data, "radius") else data.shadow_soft_size
     # Nomad suns read "intensity" (normalized), the other types "power" (world space).
     # Fields Blender cannot represent (factor) are omitted so Nomad keeps them.
-    header["intensity" if data.type == "SUN" else "power"] = data.energy
+    if data.type == "SUN":
+        header["intensity"] = data.energy
+    else:
+        header["power"] = data.energy / POWER_TO_WATTS
     header["kelvin"] = data.temperature
     tinted = any(abs(channel - 1.0) > 0.001 for channel in data.color)
     header["use_kelvin"] = data.use_temperature and not tinted
@@ -2578,23 +2601,55 @@ def replace_scene_objects(scene):
     force_full_ids.clear()
 
 
+def ancestors_shown(obj):
+    node = obj.parent
+    while node is not None:
+        if not node.get(OWN_VISIBLE, True):
+            return False
+        node = node.parent
+    return True
+
+
+def reported_visible(obj):
+    """The node's own flag: hidden only by its group, it still reports its own."""
+    if not obj.visible_get() and not ancestors_shown(obj):
+        return bool(obj.get(OWN_VISIBLE, True))
+    return obj.visible_get()
+
+
+def cascade_visibility(obj):
+    """Nomad hides a hidden group's whole subtree; Blender's parenting does not, so the linked
+    nodes from obj down get the effective flag (own and every ancestor's)."""
+    stack = [(obj, ancestors_shown(obj))]
+    while stack:
+        node, above = stack.pop()
+        if OWN_VISIBLE in node:
+            visible = above and bool(node[OWN_VISIBLE])
+            node.hide_render = not visible
+            if visible:
+                node.hide_viewport = False  # heal a stuck "disable in viewports" flag
+            try:
+                node.hide_set(not visible)  # the eye icon is the single viewport switch
+            except RuntimeError:
+                pass
+            visibility_states[node.as_pointer()] = (node.visible_get(), node.hide_select)  # no echo
+        above = above and bool(node.get(OWN_VISIBLE, True))
+        stack.extend((child, above) for child in node.children)
+
+
 def apply_object_state(obj, header):
     obj.name = header.get("name", obj.name)
     if "visible" in header:
-        visible = bool(header["visible"])
-        obj.hide_render = not visible
-        if visible:
-            obj.hide_viewport = False  # heal a stuck "disable in viewports" flag
-        try:
-            obj.hide_set(not visible)  # the eye icon is the single viewport switch
-        except RuntimeError:
-            pass
+        obj[OWN_VISIBLE] = bool(header["visible"])
     if "locked" in header:
         obj.hide_select = bool(header["locked"])  # Nomad's lock = Blender's selectability lock
-    if "visible" in header or "locked" in header:
-        visibility_states[obj.as_pointer()] = (obj.visible_get(), obj.hide_select)  # do not echo the applied state
+    parent = obj.parent
     if "world_matrix" in header:
         apply_object_transform(obj, header)
+    if "visible" in header or obj.parent is not parent:
+        cascade_visibility(obj)  # after the transform: it may have moved under a hidden group
+    if "visible" in header or "locked" in header:
+        visibility_states[obj.as_pointer()] = (obj.visible_get(), obj.hide_select)  # do not echo the applied state
     remember_object(obj)
 
 
@@ -2799,6 +2854,10 @@ def receive_shading_config(header):
         apply_shading_config(settings)
 
 
+def receive_postprocess_config(header):
+    post.apply(bpy.context.scene, header.get("postprocess"))
+
+
 def receive_asset(header, binary):
     """An environment blob: a cache fill for the shading config, never an edit by itself."""
     global pending_shading
@@ -2914,14 +2973,18 @@ def apply_light_properties(obj, header):
     if obj.data.type == "SUN":  # suns use Nomad's normalized intensity, same value both sides
         obj.data.energy = float(header.get("intensity", header.get("power", 1.0)))
     else:
-        obj.data.energy = float(header.get("power", header.get("intensity", 10.0)))
+        obj.data.energy = float(header.get("power", header.get("intensity", 10.0))) * POWER_TO_WATTS
     obj.data.use_shadow = bool(header.get("shadow_cast", True))
     if obj.data.type == "SPOT":
         obj.data.spot_size = float(header.get("spot_angle", obj.data.spot_size))
         obj.data.spot_blend = float(header.get("spot_softness", obj.data.spot_blend))
     if obj.data.type == "SUN":
         obj.data.angle = float(header.get("angle", obj.data.angle))
-    if obj.data.type in {"POINT", "SPOT"}:
+    # Cycles casts a spot's cone from every point of its sphere, widening the pool (Nomad's
+    # 3.1-unit spot: about double); Nomad casts from the centre, so spots stay points
+    if obj.data.type == "SPOT":
+        obj.data.shadow_soft_size = 0.0
+    elif obj.data.type == "POINT":
         obj.data.shadow_soft_size = float(header.get("size", obj.data.shadow_soft_size))
 
 
@@ -3013,6 +3076,7 @@ def scene_config(scene):
         "sync_lights": scene.nomad_link_sync_lights,
         "sync_cameras": scene.nomad_link_sync_cameras,
         "sync_shading": scene.nomad_link_sync_shading,
+        "sync_postprocess": scene.nomad_link_sync_postprocess,
     }
 
 
@@ -3058,6 +3122,7 @@ def receive_session_config(header):
         "sync_lights": bool(header.get("sync_lights", False)),
         "sync_cameras": bool(header.get("sync_cameras", False)),
         "sync_shading": bool(header.get("sync_shading", False)),
+        "sync_postprocess": bool(header.get("sync_postprocess", False)),
     }
     sent = config_sent
     config_sent = None
@@ -3084,6 +3149,7 @@ def receive_session_config(header):
         scene.nomad_link_sync_lights = incoming["sync_lights"]
         scene.nomad_link_sync_cameras = incoming["sync_cameras"]
         scene.nomad_link_sync_shading = incoming["sync_shading"]
+        scene.nomad_link_sync_postprocess = incoming["sync_postprocess"]
     finally:
         applying_config = False
     config_desired = incoming
@@ -3263,6 +3329,10 @@ def receive_packet(header, binary):
         header, bpy.context.scene.nomad_link_sync_shading
     ):
         receive_shading_config(header)
+    elif message_type == "postprocess_config" and live_allowed(
+        header, bpy.context.scene.nomad_link_sync_postprocess
+    ):
+        receive_postprocess_config(header)
     elif message_type == "asset":
         receive_asset(header, binary)
     elif message_type == "request_asset":
@@ -3561,6 +3631,7 @@ def poll_visibility(scene):
         seen[pointer] = state
         previous = visibility_states.get(pointer)
         if previous is not None and previous != state:
+            obj[OWN_VISIBLE] = reported_visible(obj)
             flag = {"LIGHT": "light", "CAMERA": "camera"}.get(obj.type, "transform")
             queue_dirty(obj, flag, 0.1)
     visibility_states = seen
@@ -3977,6 +4048,8 @@ class NOMAD_PT_link(bpy.types.Panel):
         controls.prop(scene, "nomad_link_sync_lights")
         controls.prop(scene, "nomad_link_sync_cameras")
         controls.prop(scene, "nomad_link_sync_shading")
+        if post.supported():
+            controls.prop(scene, "nomad_link_sync_postprocess")
         if scene.nomad_link_live_sync and not linked_object_count(scene):
             live.label(text="Use Send or Get once to link existing objects", icon="INFO")
 
@@ -4757,6 +4830,16 @@ def register():
         default=False,
         update=settings_changed,
     )
+    bpy.types.Scene.nomad_link_sync_postprocess = bpy.props.BoolProperty(
+        name="Post-Processing",
+        description=(
+            "Nomad's post-processing channel, rebuilt as the Nomad Post compositor group: tone "
+            "mapping, bloom, chromatic aberration, sharpness, scanlines, grain and vignette. "
+            "Sets the view transform to Standard; shows in the viewport's Rendered mode"
+        ),
+        default=False,
+        update=settings_changed,
+    )
     bpy.types.Scene.nomad_link_auto_update = bpy.props.BoolProperty(name="Automatic Updates", default=True)
     if depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(depsgraph_update)
@@ -4782,6 +4865,7 @@ def unregister():
             handlers.remove(undo_redo_post)
     del bpy.types.Scene.nomad_link_auto_update
     del bpy.types.Scene.nomad_link_sync_shading
+    del bpy.types.Scene.nomad_link_sync_postprocess
     del bpy.types.Scene.nomad_link_sync_cameras
     del bpy.types.Scene.nomad_link_sync_lights
     del bpy.types.Scene.nomad_link_sync_materials

@@ -31,6 +31,10 @@ Linked meshes keep a persistent link ID. Topology-changing edits, remesh operati
 
 Without a link, **File → Import → Nomad Sculpt (.nom)** opens a Nomad file (dropping one on the 3D viewport works too), and **File → Export → Nomad Sculpt (.nom)** saves the meshes, lights and camera objects as one. The export writes the same data the link sends, plus the hierarchy and the 3D viewport as Nomad's camera. N-gons are triangulated, and **Apply Modifiers** trades a mesh's shape keys for its modifier result.
 
+Lights carry their brightness over: Nomad's point and spot power becomes 4π times as many Blender watts (Blender's watts spread over the whole sphere), and a sun's intensity is used as it is. A Cycles render then lights a surface as Nomad's viewport does.
+
+**Post-Processing** (Blender 5.0 and later) rebuilds Nomad's post stack as the **Nomad Post** compositor group, out of stock nodes: its tone mapping (Kajiya, AgX, ACES, Khronos), exposure, saturation and contrast as Math nodes, bloom as a Scale + Blur pyramid matched to Nomad's, chromatic aberration, sharpness, scanlines, grain and vignette. Only the active effects are built. It sets the view transform to Standard, since the tone mapping happens in the group, and turns on the compositor in the 3D viewport so the Rendered view shows it. Colour curves are not translated. With Nomad's post-processing off, the group applies Nomad's preview tone mapping (Khronos PBR Neutral), as Nomad does.
+
 Nomad-generated materials occupy their own Blender material slot. A custom Blender shader is left alone if the generated material has been removed; enable material sync only when shader translation is wanted.
 
 The wire protocol is versioned independently of Nomad, so ordinary Nomad releases do not require an extension update. If the package is installed from a Blender extension repository, a handshake can automatically install the required compatible version from that same repository. A ZIP-only installation has no remote update source and therefore keeps running until the protocol minimum changes.
