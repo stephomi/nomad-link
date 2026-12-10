@@ -33,13 +33,13 @@ def parameters(post):
     def value(name, default):
         return float(post.get("postprocess_" + name, default))
 
-    parms = {"mode": 4, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
+    # mode -1, post off or tone off: Nomad's viewport shows the shading as plain sRGB, clipped
+    parms = {"mode": -1, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
              "sharpen": 0.0, "scanline": 0.0, "spacing": 1.0, "grain": 0.0, "vigsize": 0.0,
              "vighard": 0.5, "vigcolor": (0.0, 0.0, 0.0), "intensity": 0.0, "radius": 0.6,
              "threshold": 0.25, "bloomcolor": (1.0, 1.0, 1.0)}
     if not post.get("postprocess_enable", False):
-        return parms  # Nomad's preview path: Khronos PBR Neutral straight on the shading
-    parms["mode"] = -1  # post on, tone off: plain sRGB, clipped
+        return parms
     if on("tone"):
         parms["mode"] = TONE_MODES.get(str(post.get("postprocess_tone_mapping", "agx")), 0)
         parms["exposure"] = value("tone_exposure", 1.0)
@@ -150,9 +150,6 @@ class Graph:
     def mix(self, a, b, t):  # a + (b - a) t, t scalar
         return self.v("ADD", a, self.scale(self.v("SUBTRACT", b, a), t))
 
-    def select(self, cond, yes, no):  # scalars; cond is 0 or 1
-        return self.m("ADD", no, self.m("MULTIPLY", cond, self.m("SUBTRACT", yes, no)))
-
     def clamp01(self, vec):
         return self.v("MINIMUM", self.v("MAXIMUM", vec, 0.0), 1.0)
 
@@ -216,24 +213,6 @@ def tone_aces(g, col):
     return g.clamp01(col)
 
 
-def tone_khronos(g, col):
-    start, desaturation = 0.8 - 0.04, 0.15
-    r, gr, b = g.split(col)
-    low = g.m("MINIMUM", r, g.m("MINIMUM", gr, b))
-    offset = g.select(g.m("LESS_THAN", low, 0.08),
-                      g.m("SUBTRACT", low, g.m("MULTIPLY", g.m("MULTIPLY", low, low), 6.25)), 0.04)
-    col = g.v("SUBTRACT", col, g.splat(offset))
-    r, gr, b = g.split(col)
-    peak = g.m("MAXIMUM", r, g.m("MAXIMUM", gr, b))
-    d = 1.0 - start
-    new_peak = g.m("SUBTRACT", 1.0, g.m("DIVIDE", d * d, g.m("ADD", peak, d - start)))
-    squeezed = g.scale(col, g.m("DIVIDE", new_peak, peak))
-    fade = g.m("SUBTRACT", 1.0, g.m("DIVIDE", 1.0, g.m("MULTIPLY_ADD", g.m("SUBTRACT", peak, new_peak),
-                                                         desaturation, 1.0)))
-    toned = g.mix(squeezed, g.splat(new_peak), fade)
-    return g.mix(toned, col, g.m("LESS_THAN", peak, start))
-
-
 # ------------------------------------------------------------------ the chain
 
 def add_bloom(g, image, parms, width, height):
@@ -283,7 +262,7 @@ def compose(g, col, parms):
     if mode == 2:  # AgX ends in display values
         srgb = g.clamp01(tone_agx(g, col))
         return g.colorspace(srgb, "sRGB", "Linear Rec.709")
-    toned = {1: tone_kajiya, 3: tone_aces, 4: tone_khronos}.get(mode)
+    toned = {1: tone_kajiya, 3: tone_aces}.get(mode)
     return g.clamp01(toned(g, col) if toned else col)  # sRGB round trip of a clip = a clip
 
 
@@ -378,7 +357,9 @@ def apply(scene, post):
     if tree is None:
         tree = bpy.data.node_groups.get(TREE) or bpy.data.node_groups.new(TREE, "CompositorNodeTree")
         scene.compositing_node_group = tree
-    if tree.name == TREE and not any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes):
+    wired = any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes)
+    if tree.name == TREE and not wired:
+        wired = True
         tree.nodes.clear()
         if not tree.interface.items_tree:
             tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
@@ -390,6 +371,8 @@ def apply(scene, post):
         out.location = (600, 0)
         tree.links.new(layers.outputs["Image"], node.inputs[0])
         tree.links.new(node.outputs[0], out.inputs[0])
+    if not wired:
+        return False  # the scene's own compositor does not run the group: its look stays
     # Nomad's tone mapping happens in the graph: show its result untouched
     scene.view_settings.view_transform = "Standard"
     scene.view_settings.look = "None"

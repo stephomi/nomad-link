@@ -48,4 +48,16 @@ ok3 = child.hide_get() and addon.reported_visible(child) and not addon.reported_
 addon.apply_object_state(group, {"visible": True})
 ok3 = ok3 and not child.hide_get()
 print("  ok    live: hidden group hides its subtree" if ok3 else "  FAIL live cascade")
-sys.exit(0 if ok1 and ok2 and ok3 else 1)
+
+# the same from Blender's side: the eye icon on a linked group takes its subtree along
+for obj in (group, child):
+    obj[addon.MESH_ID] = obj.name
+addon.poll_visibility(bpy.context.scene)
+group.hide_set(True)
+addon.poll_visibility(bpy.context.scene)
+ok4 = child.hide_get() and addon.reported_visible(child) and not addon.reported_visible(group)
+group.hide_set(False)
+addon.poll_visibility(bpy.context.scene)
+ok4 = ok4 and not child.hide_get() and not group.hide_get()
+print("  ok    live: group hidden in Blender hides its subtree" if ok4 else "  FAIL Blender-side cascade")
+sys.exit(0 if ok1 and ok2 and ok3 and ok4 else 1)

@@ -334,6 +334,7 @@ def purge_legacy_transform_empties():
 
 def resolve_deferred_parents():
     """Re-parent the nodes whose parent had not arrived yet."""
+    moved = []
     for link_id, parent_id in tuple(deferred_parents.items()):
         obj = find_linked_object(link_id)
         parent = find_linked_object(parent_id)
@@ -343,7 +344,11 @@ def resolve_deferred_parents():
             continue
         deferred_parents.pop(link_id, None)
         set_parent_keep_world(obj, parent)
-        cascade_visibility(obj)
+        moved.append(obj)
+    if moved:
+        children = child_map()  # once every parent is set
+        for obj in moved:
+            cascade_visibility(obj, children)
 
 
 def apply_object_transform(obj, header):
@@ -1134,8 +1139,10 @@ def make_material(mesh, header, has_color, has_roughness, has_metalness, link_id
     shader.inputs["IOR"].default_value = float(settings.get("refraction_ior", 1.45))
     # Nomad's subsurface reads about twice as strong as Principled's at the same weight
     # (matched by eye, as the Houdini bridge's OpenPBR mapping); its colour is a bleed-through
-    # tint, which becomes the per-channel radius; a negative depth means auto, by magnitude
-    subsurface = settings.get("material_type") == "subsurface"
+    # tint, which becomes the per-channel radius; a negative depth means auto, by magnitude.
+    # translucency_factor scales Nomad's light through the back, which Principled's one weight
+    # also carries: following it keeps a back-lit render within 15% of Nomad (measured in Cycles)
+    subsurface = settings.get("material_type") == "subsurface" and settings.get("translucency", True)
     weight = max(0.0, min(1.0, float(settings.get("translucency_factor", 1.0))))
     shader.inputs["Subsurface Weight"].default_value = weight * SUBSURFACE_WEIGHT if subsurface else 0.0
     depth = abs(float(settings.get("subsurface_depth", 0.15))) or 0.15
@@ -2491,6 +2498,21 @@ NOMAD_LIGHT_TYPES = {"SUN": "directional", "POINT": "point", "SPOT": "spot"}
 BLENDER_LIGHT_TYPES = {"directional": "SUN", "point": "POINT", "spot": "SPOT"}
 
 
+# Nomad's softness is the share of the cone's angle that fades, Blender's blend the share of
+# 1 - cos(half angle): converted so both keep the same full-strength inner cone. Across the
+# fade Nomad follows t^2 and Blender a smoothstep, at most 0.3 brighter.
+def spot_blend(angle, softness):
+    edge = math.cos(angle * 0.5)
+    inner = math.cos((1.0 - max(0.0, min(1.0, softness))) * angle * 0.5)
+    return max(0.0, min(1.0, (inner - edge) / max(1.0 - edge, 1e-6)))
+
+
+def spot_softness(angle, blend):
+    edge = math.cos(angle * 0.5)
+    inner = math.acos(max(-1.0, min(1.0, edge + blend * (1.0 - edge))))
+    return max(0.0, min(1.0, 1.0 - inner / max(angle * 0.5, 1e-6)))
+
+
 def light_settings(obj):
     data = obj.data
     light_type = NOMAD_LIGHT_TYPES.get(data.type, "point")
@@ -2504,7 +2526,7 @@ def light_settings(obj):
     # only fields the Blender light type actually has: the rest keep their Nomad values
     if data.type == "SPOT":
         header["spot_angle"] = data.spot_size
-        header["spot_softness"] = data.spot_blend
+        header["spot_softness"] = spot_softness(data.spot_size, data.spot_blend)
     if data.type == "SUN":
         header["angle"] = data.angle
     if data.type == "POINT":  # a spot arrives at size 0 (apply_light_properties): Nomad keeps its own
@@ -2617,13 +2639,28 @@ def reported_visible(obj):
     return obj.visible_get()
 
 
-def cascade_visibility(obj):
+def shown_below(obj):
+    """What obj's children inherit: its own flag and every ancestor's."""
+    return bool(obj.get(OWN_VISIBLE, True)) and ancestors_shown(obj)
+
+
+def child_map():
+    """Every object's children in one pass: Object.children scans all objects on each call."""
+    children = {}
+    for child in bpy.data.objects:
+        if child.parent is not None:
+            children.setdefault(child.parent, []).append(child)
+    return children
+
+
+def cascade_visibility(obj, children=None, itself=True):
     """Nomad hides a hidden group's whole subtree; Blender's parenting does not, so the linked
-    nodes from obj down get the effective flag (own and every ancestor's)."""
+    nodes from obj down get the effective flag (own and every ancestor's). Without `children`
+    (a child_map) only obj gets it; with `itself` off obj stays as the user set it."""
     stack = [(obj, ancestors_shown(obj))]
     while stack:
         node, above = stack.pop()
-        if OWN_VISIBLE in node:
+        if OWN_VISIBLE in node and (itself or node != obj):
             visible = above and bool(node[OWN_VISIBLE])
             node.hide_render = not visible
             if visible:
@@ -2634,11 +2671,13 @@ def cascade_visibility(obj):
                 pass
             visibility_states[node.as_pointer()] = (node.visible_get(), node.hide_select)  # no echo
         above = above and bool(node.get(OWN_VISIBLE, True))
-        stack.extend((child, above) for child in node.children)
+        if children:
+            stack.extend((child, above) for child in children.get(node, ()))
 
 
 def apply_object_state(obj, header):
     obj.name = header.get("name", obj.name)
+    below = shown_below(obj)
     if "visible" in header:
         obj[OWN_VISIBLE] = bool(header["visible"])
     if "locked" in header:
@@ -2646,8 +2685,10 @@ def apply_object_state(obj, header):
     parent = obj.parent
     if "world_matrix" in header:
         apply_object_transform(obj, header)
-    if "visible" in header or obj.parent is not parent:
-        cascade_visibility(obj)  # after the transform: it may have moved under a hidden group
+    if "visible" in header or obj.parent != parent:
+        # after the transform: it may have moved under a hidden group. Every header carries
+        # the flag, so the subtree is walked only when what it inherits changed
+        cascade_visibility(obj, child_map() if shown_below(obj) != below else None)
     if "visible" in header or "locked" in header:
         visibility_states[obj.as_pointer()] = (obj.visible_get(), obj.hide_select)  # do not echo the applied state
     remember_object(obj)
@@ -2977,7 +3018,8 @@ def apply_light_properties(obj, header):
     obj.data.use_shadow = bool(header.get("shadow_cast", True))
     if obj.data.type == "SPOT":
         obj.data.spot_size = float(header.get("spot_angle", obj.data.spot_size))
-        obj.data.spot_blend = float(header.get("spot_softness", obj.data.spot_blend))
+        if "spot_softness" in header:
+            obj.data.spot_blend = spot_blend(obj.data.spot_size, float(header["spot_softness"]))
     if obj.data.type == "SUN":
         obj.data.angle = float(header.get("angle", obj.data.angle))
     # Cycles casts a spot's cone from every point of its sphere, widening the pool (Nomad's
@@ -3623,6 +3665,7 @@ def poll_visibility(scene):
     """
     global visibility_states
     seen = {}
+    toggled = []
     for obj in scene.objects:
         if not obj.get(MESH_ID) or not supported_object(obj):
             continue
@@ -3632,9 +3675,16 @@ def poll_visibility(scene):
         previous = visibility_states.get(pointer)
         if previous is not None and previous != state:
             obj[OWN_VISIBLE] = reported_visible(obj)
+            if previous[0] != state[0]:
+                toggled.append(obj)
             flag = {"LIGHT": "light", "CAMERA": "camera"}.get(obj.type, "transform")
             queue_dirty(obj, flag, 0.1)
     visibility_states = seen
+    if toggled:
+        # a group hidden or shown here takes its subtree along, as it does in Nomad
+        children = child_map()
+        for obj in toggled:
+            cascade_visibility(obj, children, itself=False)
 
 
 def poll_world(scene):
@@ -4685,7 +4735,7 @@ def export_nom(context, path, selection=False, modifiers=True, scale=1.0, lights
                  "selected": obj.select_get(), "selected_main": obj == context.view_layer.objects.active}
         if obj in exported:
             # a hidden Nomad node hides its whole subtree, so groups stay visible
-            entry["visible"] = obj.visible_get()
+            entry["visible"] = reported_visible(obj)
         if obj.type == "MESH":
             entry["mesh"] = mesh_index(obj)
         elif obj in exported and obj.type == "LIGHT":

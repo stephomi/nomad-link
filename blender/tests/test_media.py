@@ -103,10 +103,24 @@ check("light object", spot.type == "LIGHT" and spot.data.type == "SPOT")
 check("light power (Nomad power x 4 pi watts)", abs(spot.data.energy - 42.0 * addon.POWER_TO_WATTS) < 1e-3, spot.data.energy)
 check("spot angle", abs(spot.data.spot_size - 0.8) < 1e-5, spot.data.spot_size)
 check("light color", all(abs(a - b) < 1e-5 for a, b in zip(spot.data.color, (1.0, 0.5, 0.25))))
+# Nomad softness 0.25 of a 0.8 cone: full strength inside 0.75 x 0.4 rad, in Blender's cosine blend
+inner = math.cos(0.4) + spot.data.spot_blend * (1.0 - math.cos(0.4))
+check("spot softness keeps the inner cone", abs(inner - math.cos(0.3)) < 1e-5, spot.data.spot_blend)
+check("spot softness round trip", abs(addon.light_settings(spot)["spot_softness"] - 0.25) < 1e-4,
+      addon.light_settings(spot)["spot_softness"])
 # nomad (0,0,5) -> blender (0,-5,0); lights map as world geometry, no mesh conjugation
 check("light placement unconjugated",
       all(abs(a - b) < 1e-5 for a, b in zip(spot.matrix_world.translation, (0, -5, 0))),
       list(spot.matrix_world.translation))
+
+# --- subsurface: the weight follows translucency_factor
+for factor, translucency, want in ((1.0, True, 0.5), (0.5, True, 0.25), (0.0, True, 0.0), (1.0, False, 0.0)):
+    skin = bpy.data.meshes.new("Skin")
+    addon.make_material(skin, {"material": {"material_type": "subsurface", "translucency": translucency,
+                                            "translucency_factor": factor}}, False, False, False)
+    shader = next(n for n in skin.materials[0].node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    check("subsurface weight, factor %.1f translucency %s" % (factor, translucency),
+          abs(shader.inputs["Subsurface Weight"].default_value - want) < 1e-6)
 
 # --- camera
 cam = bpy.data.objects["Cam"]

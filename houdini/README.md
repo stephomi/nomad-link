@@ -83,8 +83,7 @@ Nomad; **Environment Search Path** is the fallback for a Nomad that does not ser
 
 **Import Post-Processing** (on by default) turns Nomad's post settings into a COP
 image filter, the **Nomad Link Post** COP, on `/Render/rendersettings`. husk applies
-it to renders and the Karma viewport applies it live: tone mapping (including the
-Khronos curve Nomad uses while its post-processing is off), exposure, saturation,
+it to renders and the Karma viewport applies it live: tone mapping, exposure, saturation,
 contrast, bloom, chromatic aberration, sharpness, scanlines, grain and vignette. Nomad's
 formulas are OpenCL ports; its bloom blur pyramid is rebuilt from stock Resample and
 Blur COPs calibrated against it. View the result through an untonemapped sRGB display

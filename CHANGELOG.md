@@ -7,6 +7,11 @@ Every release publishes the section named after its version as the release notes
 - `shading_config` carries Nomad's background: `background_type` (environment, color or
   gradient), `background_color`, `background_exposure`, and the gradient's
   `background_gradient_type`, `_angle`, `_value`, `_1` (top) and `_2` (bottom).
+- `shading_config` carries Nomad's volumetric fog: `fog_enable`, `fog_color`, `fog_density`,
+  `fog_opacity`, `fog_anisotropy`, `fog_ambient`, `fog_detail`, `fog_shape`, and the
+  scene-derived `fog_detail_scale`, `fog_bottom` and `fog_top`.
+- An `error` carries an optional `level`. With `"warning"` the sender recovers by itself:
+  Nomad shows it in the Link panel only and raises no notification.
 
 ## 0.11.50
 

@@ -531,8 +531,13 @@ instances a whole branch sends every copy as its own nodes.
 
 ## 9. Recovery
 
-```json
-{ "type": "error", "message": "...", "request_id": "<echoed when the failed request carried one>" }
+```jsonc
+{
+    "type": "error",
+    "message": "...",
+    "request_id": "…",   // echoed when the failed request carried one
+    "level": "warning"   // optional: the sender recovers by itself, do not alert the user
+}
 ```
 
 - After any `error`, clear delta and known-instance caches. Send `mesh_full` next.
@@ -819,7 +824,18 @@ sends one of each with `"live_sync": false`. Apply them even when the channel is
         "background_gradient_value": 0.0,               // [-1, 1], shifts the midpoint
         "background_gradient_1": [0.066, 0.063, 0.061], // linear RGB: top, center (radial), zenith (sky)
         "background_gradient_2": [0.004, 0.003, 0.003], // linear RGB: bottom, corners (radial), nadir (sky)
-        "lights_enable": true            // scene lights on
+        "lights_enable": true,           // scene lights on
+        "fog_enable": false,             // volumetric fog
+        "fog_color": [1.0, 1.0, 1.0],    // linear RGB scattering albedo
+        "fog_density": 0.45,             // [0, 1]
+        "fog_opacity": 1.0,              // [0, 1], most of the image the fog may cover
+        "fog_anisotropy": 0.0,           // [-1, 1], forward (+) or back (-) scattering
+        "fog_ambient": 0.3,              // [0, 1], environment light on the fog
+        "fog_detail": 0.0,               // [0, 1], 0 smooth, 1 broken into wisps
+        "fog_shape": "uniform",          // uniform | vertical
+        "fog_detail_scale": 2.0,         // world size of the largest wisp; absent = derived from the scene
+        "fog_bottom": 0.0,               // world y of the band, vertical only; absent = derived from the scene
+        "fog_top": 1.0
     }
 }
 ```

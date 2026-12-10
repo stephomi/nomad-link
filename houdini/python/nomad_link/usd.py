@@ -702,13 +702,13 @@ def post_parms(post):
     def value(name, default):
         return float(post.get("postprocess_" + name, default))
 
-    parms = {"mode": 4, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
+    # mode -1, post off or tone off: Nomad's viewport shows the shading as plain sRGB, clipped
+    parms = {"mode": -1, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
              "sharpen": 0.0, "scanline": 0.0, "spacing": 1.0, "grain": 0.0, "vigsize": 0.0,
              "vighard": 0.5, "vigcolor": (0.0, 0.0, 0.0), "intensity": 0.0, "radius": 0.6,
              "threshold": 0.25, "bloomcolor": (1.0, 1.0, 1.0)}
     if not post.get("postprocess_enable", False):
-        return parms  # Nomad's preview path: Khronos PBR Neutral straight on the shading
-    parms["mode"] = -1  # post on, tone off: plain sRGB, clipped
+        return parms
     if on("tone"):
         parms["mode"] = POST_TONE_MODES.get(str(post.get("postprocess_tone_mapping", "agx")), 0)
         parms["exposure"] = value("tone_exposure", 1.0)

@@ -18,7 +18,7 @@ def check(label, ok, detail=""):
 
 # --- the config -> effect values
 check("no config leaves the scene alone", post.apply(bpy.context.scene, {}) is False)
-check("post off is Nomad's Khronos preview", post.parameters({"postprocess_enable": False})["mode"] == 4)
+check("post off clips: Nomad's viewport is linear", post.parameters({"postprocess_enable": False})["mode"] == -1)
 check("post on with tone off clips", post.parameters({"postprocess_enable": True})["mode"] == -1)
 p = post.parameters({"postprocess_enable": True, "postprocess_tone_enable": True,
                      "postprocess_tone_mapping": "aces", "postprocess_tone_exposure": 2.0,
@@ -63,10 +63,11 @@ else:
         pixels = numpy.array(result.pixels[:], "f4").reshape(size[1], size[0], 4)
         return check_apply, scene, pixels
 
-    applied, scene, pixels = render({"postprocess_enable": False}, (1.6316, 1.6316, 1.6316))
+    applied, scene, pixels = render({"postprocess_enable": False}, (1.6316, 0.5, 0.25))
     check("applied as the scene's compositor", applied and scene.compositing_node_group.name == post.TREE)
     check("view transform Standard", scene.view_settings.view_transform == "Standard")
-    check("Khronos preview: 1.6316 -> 0.9462", abs(pixels[24, 32, 0] - 0.9462) < 2e-3, str(pixels[24, 32, 0]))
+    check("post off: untouched, clipped at 1", numpy.allclose(pixels[24, 32, :3], (1.0, 0.5, 0.25), atol=1e-4),
+          str(pixels[24, 32, :3]))
     _, _, pixels = render({"postprocess_enable": True}, (1.6316, 0.5, 0.0))
     check("tone mapping off clips at 1", numpy.allclose(pixels[24, 32, :3], (1.0, 0.5, 0.0), atol=1e-4),
           str(pixels[24, 32, :3]))
@@ -81,6 +82,17 @@ else:
     check("bloom adds Nomad's light, edges included", numpy.allclose(bloomed[..., 0], expect, atol=2e-3),
           "%.4f..%.4f want %.4f" % (bloomed[..., 0].min(), bloomed[..., 0].max(), expect))
     check("bloom only adds light", (bloomed[..., :3] >= plain[..., :3] - 1e-5).all())
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.compositing_node_group = bpy.data.node_groups.new("Mine", "CompositorNodeTree")
+    look = scene.view_settings.view_transform
+    check("a scene's own compositor keeps its look", post.apply(scene, {"postprocess_enable": False}) is False
+          and look != "Standard" and scene.view_settings.view_transform == look, look)
+    node = scene.compositing_node_group.nodes.new("CompositorNodeGroup")
+    node.node_tree = bpy.data.node_groups[post.GROUP]
+    check("the group added to it applies the look", post.apply(scene, {"postprocess_enable": False}) is True
+          and scene.view_settings.view_transform == "Standard")
 
 print("\nall good" if not fails else "\nFAILED: %s" % fails)
 sys.exit(1 if fails else 0)

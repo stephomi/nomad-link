@@ -19,8 +19,8 @@
         "network": "Discover and connect to Nomad Sculpt on the local network"
       },
       "archive_url": "./nomad_blender_link-0.11.51.zip",
-      "archive_size": 78568,
-      "archive_hash": "sha256:66155e94f99bd43c269f1c949c22b20e56e46ca4f8751730452947e36b96eae8"
+      "archive_size": 87178,
+      "archive_hash": "sha256:6efa7bb596d882ce49c5d44c97d08192bd930ba9e68c75eba8b023804fb07ddc"
     }
   ]
 }
