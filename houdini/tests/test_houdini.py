@@ -7,7 +7,9 @@ Builds the real HDAs, cooks them, and checks the geometry that comes out of
 each direction. No Nomad and no network beyond loopback.
 """
 import os
+import shutil
 import sys
+import tempfile
 
 import numpy
 
@@ -68,19 +70,39 @@ node_out = container.createNode("nomad_link_out")
 
 for name in ("host", "port", "connect", "disconnect", "status", "getsel", "getscene",
              "source", "applyxform", "reverse", "scale", "importuv", "importcolor",
-             "importgroups", "revision"):
+             "importgroups"):
     check(node_in.parm(name) is not None, "In has a `%s` parm" % name)
 for name in ("meshname", "send", "autosend", "answer", "applyxform", "reverse",
              "scale", "senduv", "sendcolor", "meshid", "geoid"):
     check(node_out.parm(name) is not None, "Out has a `%s` parm" % name)
 
-inner = node_in.node("build")
-check(inner is not None and inner.parm("revision") is not None,
-      "the inner Python SOP got its spare parms")
-check(inner.parm("revision").expression() == 'ch("../revision")',
-      "spare parms reference the asset: %s" % inner.parm("revision").expression())
-check(node_in.node("build").parm("source").expression() == 'chs("../source")',
-      "string parms use chs()")
+templates = node_in.parmTemplateGroup()
+check([f.folderType() for f in (templates.findFolder("Connection"), templates.findFolder("Import"))]
+      == [hou.folderType.Tabs, hou.folderType.Tabs], "Connection and Import are tabs")
+check(templates.find("connect").joinsWithNext() and templates.find("port").tags().get("sidefx::slider") == "none"
+      and templates.find("status").type() == hou.parmTemplateType.Label
+      and templates.find("host").conditionals()[hou.parmCondType.DisableWhen] == "{ usehost == 0 }",
+      "Connect sits beside Disconnect, Port has no slider, Status is a label, Host follows Use Custom Host")
+check(templates.find("status").labelParmType() == hou.labelParmType.Message,
+      "Status is a message line, SideFX's block look")
+for type_name, category in (("nomad_link_in", hou.sopNodeTypeCategory()),
+                            ("nomad_link_out", hou.sopNodeTypeCategory()),
+                            ("nomad_link_import", hou.lopNodeTypeCategory())):
+    asset = hou.nodeType(category, type_name)
+    tool = hou.shelves.tool(hou.shelves.defaultToolName(category.name(), type_name))
+    check(tool is not None and tool.toolMenuLocations() == ("Nomad",),
+          "%s sits under Nomad in the Tab menu" % asset.description())
+connected = []
+nodes.client().connect = lambda host, port: connected.append((host, port))
+node_in.parm("host").set("10.0.0.5")
+nodes.connect_button({"node": node_in})
+node_in.parm("usehost").set(1)
+nodes.connect_button({"node": node_in})
+del nodes.client().connect
+node_in.parm("usehost").set(0)
+node_in.parm("host").set("")
+check(connected == [("", 48312), ("10.0.0.5", 48312)],
+      "Connect finds Nomad on the network unless Use Custom Host is on: %s" % connected)
 
 check(len(node_in.geometry().points()) == 0, "In cooks empty while disconnected")
 
@@ -92,11 +114,12 @@ check(wait(link, lambda: link.connected and link.nomad_version == "2.0"),
       "Houdini connects and pairs")
 
 # ---------------------------------------------------------------- Nomad -> Houdini
+undo_steps = len(hou.undos.undoLabels())
 nomad.send(*nomad_quad_and_tri())
-check(wait(link, lambda: "m1" in link.meshes), "mesh_full lands in the cache")
+check(wait(link, lambda: "m1" in link.meshes), "mesh_full reaches the cache")
 # the refresh is coalesced, so it lands a pump or two after the data does
-check(wait(link, lambda: node_in.evalParm("revision") > 0),
-      "the In SOP's revision parm was bumped")
+check(wait(link, lambda: len(node_in.geometry().points()) == 5),
+      "the In SOP recooked with the new mesh")
 
 geo = node_in.geometry()
 check(len(geo.points()) == 5, "In built 5 points, got %d" % len(geo.points()))
@@ -117,6 +140,13 @@ check([p.attribValue("name") for p in geo.prims()] == ["Sculpt", "Sculpt"],
       "prim name attribute carries the Nomad object name")
 check([p.attribValue("nomad_face_group") for p in geo.prims()] == [0, 1], "face groups imported")
 
+with hou.undos.disabler():
+    node_in.parm("importgroups").set(0)
+    check(node_in.geometry().findPrimAttrib("nomad_face_group") is None,
+          "Import Face Groups off recooks the In SOP")
+    node_in.parm("importgroups").set(1)
+    check(node_in.geometry().findPrimAttrib("nomad_face_group") is not None, "and on again")
+
 # a live stroke: the SOP must follow without anyone touching it
 revision = link.revision
 moved = numpy.array([[7.0, 7.0, 7.0]], "<f4")
@@ -128,6 +158,9 @@ check(wait(link, lambda: link.revision > revision), "mesh_delta arrives")
 check(wait(link, lambda: abs(node_in.geometry().points()[0].position()[1] - 17.0) < 1e-4),
       "the In SOP recooked from the delta (y=%.3f, expected 17)"
       % node_in.geometry().points()[0].position()[1])
+check(len(hou.undos.undoLabels()) == undo_steps,
+      "receiving a mesh and a stroke added nothing to the undo stack (%d steps added)"
+      % (len(hou.undos.undoLabels()) - undo_steps))
 
 # ---------------------------------------------------------------- Houdini -> Nomad
 box = container.createNode("box")
@@ -139,6 +172,9 @@ check(out_geo.findVertexAttrib(nodes.VERTEX_POINT) is not None,
 check(out_geo.findPrimAttrib(nodes.PRIM_SIZE) is not None, "the prim-size wrangle ran")
 check(len(node_out.geometry().points()) == len(out_geo.points()),
       "Out passes its input through unchanged")
+check(node_out.geometry().findVertexAttrib(nodes.VERTEX_POINT) is None
+      and node_out.geometry().findPrimAttrib(nodes.PRIM_SIZE) is None,
+      "and the send helpers stay out of the output")
 
 node_out.parm("meshname").set("Houdini Box")
 node_out.parm("applyxform").set(0)
@@ -158,6 +194,29 @@ houdini_corners = [v.point().number() for v in out_geo.prims()[0].vertices()]
 check(back["corners"][:len(houdini_corners)].tolist() == houdini_corners[::-1],
       "winding flipped on the way out")
 
+node_out.setInput(0, box.createOutputNode("uvunwrap"))
+nomad.received[:] = []
+node_out.parm("send").pressButton()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "the unwrapped box is sent")
+header, binary = nomad.first("mesh_full")
+unwrapped = node_out.node("OUT").geometry()
+corner_total = sum(len(prim.vertices()) for prim in unwrapped.prims())
+check(len(unwrapped.points()) < header["texcoord_count"] < corner_total,
+      "uvs are welded but seams kept: %d uvs for %d points and %d corners"
+      % (header["texcoord_count"], len(unwrapped.points()), corner_total))
+node_out.setInput(0, box)
+
+nomad.received[:] = []
+node_out.parm("autosend").set(1)
+node_out.geometry()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "Auto Send sends on a cook")
+nomad.received[:] = []
+node_out.parm("scale").set(2.0)
+node_out.geometry()
+check(wait(link, lambda: nomad.first("mesh_full")[0] is not None), "and again when Scale changes")
+node_out.parm("autosend").set(0)
+node_out.parm("scale").set(1.0)
+
 # Nomad's own Get must be answered
 nomad.received[:] = []
 nomad.send({"type": "request_scene", "request_id": "req9"})
@@ -174,7 +233,10 @@ check(wait(link, lambda: node_out.evalParm("meshid") == "nomad_side_id"),
 check(hou.nodeType(hou.lopNodeTypeCategory(), "nomad_link_import") is not None,
       "nomad_link_import is installed as a LOP")
 lop = hou.node("/stage").createNode("nomad_link_import")
+check(lop.parm("material").eval() == "materialx" and lop.parm("material").menuItems() == ("materialx", "octane"),
+      "the Import LOP builds MaterialX by default and offers Octane")
 
+lop.setCurrent(True, clear_all_selected=True)  # the user is looking at the LOP
 nomad.send({"type": "material", "mesh_id": "m1", "material": {
     "color": [0.8, 0.1, 0.1], "roughness": 0.35, "metalness": 0.0}})
 nomad.send({"type": "light", "link_id": "l1", "name": "Key", "light_type": "spot",
@@ -208,12 +270,89 @@ check(bool(bound), "a material is bound to the mesh")
 surface = UsdShade.Shader(usd_stage.GetPrimAtPath(bound.GetPath().pathString + "/OpenPBR"))
 check(surface.GetIdAttr().Get() == "ND_open_pbr_surface_surfaceshader",
       "the material is an OpenPBR surface")
-check(abs(surface.GetInput("specular_roughness").Get() - 0.35) < 1e-6,
-      "material values reached USD")
-check(bool(bound.GetSurfaceOutput("mtlx").GetConnectedSource()),
+material_path = bound.GetPath().pathString
+
+
+def roughness_is(expected):
+    shader = UsdShade.Shader(lop.stage().GetPrimAtPath(material_path + "/OpenPBR"))
+    port = shader.GetInput("specular_roughness") if shader else None
+    return bool(port) and port.Get() is not None and abs(port.Get() - expected) < 1e-6
+
+
+check(wait(link, lambda: roughness_is(0.35)),
+      "material values reached USD, through the builder in the LOP's materials library")
+check([n.path() for n in hou.selectedNodes()] == [lop.path()] and lop.isCurrent(),
+      "building materials leaves the user's selection on the LOP, not inside the library")
+check(lop.node("materials/Sculpt/OpenPBR") is not None,
+      "the material is a USD MaterialX Builder with an OpenPBR Surface inside the LOP")
+check(bool(UsdShade.Material(lop.stage().GetPrimAtPath(material_path))
+           .GetSurfaceOutput("mtlx").GetConnectedSource()),
       "bound on the mtlx render context")
-check(bool(UsdLux.SphereLight(usd_stage.GetPrimAtPath("/nomad/Key"))), "the spot light is a prim")
-check(bool(UsdGeom.Camera(usd_stage.GetPrimAtPath("/nomad/Shot"))), "the camera is a prim")
+nomad.send({"type": "shading_config", "shading": {"environment_name": "studio_1k.hdr"}})
+SCENE_OBJECTS = {"importlights": "/nomad/Key", "importcameras": "/nomad/Shot",
+                 "importenv": "/nomad/Environment"}
+check(wait(link, lambda: all(lop.stage().GetPrimAtPath(p) for p in SCENE_OBJECTS.values())),
+      "by default Nomad's light, camera and environment are on the stage")
+for toggle_name, path in SCENE_OBJECTS.items():
+    lop.parm(toggle_name).set(0)
+    left = [p for p in SCENE_OBJECTS.values() if lop.stage().GetPrimAtPath(p)]
+    check(left == [p for p in SCENE_OBJECTS.values() if p != path],
+          "%s off takes only %s off the stage" % (toggle_name, path))
+    lop.parm(toggle_name).set(1)
+
+
+def key_intensity():
+    return UsdLux.SphereLight(lop.stage().GetPrimAtPath("/nomad/Key")).GetIntensityAttr().Get()
+
+
+intensity = key_intensity()
+lop.parm("lightscale").set(2.0)
+check(abs(key_intensity() / intensity - 2.0) < 1e-5, "Light Intensity Scale multiplies the lights")
+lop.parm("lightscale").set(1.0)
+hdri_folder = tempfile.mkdtemp(prefix="nomad_link_hdri_",
+                               dir=hou.text.expandString("$HOUDINI_TEMP_DIR"))
+open(os.path.join(hdri_folder, "studio_1k.hdr"), "w").write("x")
+lop.parm("envpath").set(hdri_folder)
+dome_file = UsdLux.DomeLight(lop.stage().GetPrimAtPath("/nomad/Environment")).GetTextureFileAttr().Get()
+check(dome_file is not None and dome_file.path == os.path.join(hdri_folder, "studio_1k.hdr"),
+      "Environment Search Path finds the HDRI Nomad names")
+lop.parm("envpath").set("")
+shutil.rmtree(hdri_folder, ignore_errors=True)
+
+
+def dome_prim():
+    return lop.stage().GetPrimAtPath("/nomad/Environment")
+
+
+check(UsdGeom.Imageable(dome_prim()).GetVisibilityAttr().Get() == "invisible",
+      "with no image the dome is hidden rather than a uniform white light")
+
+# a built-in HDRI by id: Nomad serves it only on request_asset (PROTOCOL 10.3)
+HDR = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81"
+nomad.send({"type": "shading_config", "shading": {"environment_name": "studio_small_06_1k.hdr",
+                                                  "environment_id": "e2e0000000000001"}})
+check(wait(link, lambda: any(h.get("type") == "request_asset" and h.get("asset_id") == "e2e0000000000001"
+                             and h.get("collection") == "environments"
+                             for h, _ in nomad.received), 14.0),
+      "an unseen environment_id is fetched with request_asset")
+nomad.send({"type": "asset", "collection": "environments", "asset_id": "e2e0000000000001",
+            "name": "studio_small_06_1k.hdr", "binary_size": len(HDR)}, HDR)
+
+
+def dome_image():
+    asset = UsdLux.DomeLight(dome_prim()).GetTextureFileAttr().Get()
+    return asset.path if asset else ""
+
+
+check(wait(link, lambda: dome_image().endswith(".hdr") and open(dome_image(), "rb").read() == HDR),
+      "the dome reads the HDRI Nomad sent, byte for byte: %s" % dome_image())
+check(UsdGeom.Imageable(dome_prim()).GetVisibilityAttr().Get() != "invisible",
+      "with its image the dome is visible")
+
+nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
+            "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
+check(wait(link, lambda: bool(UsdLux.DistantLight(lop.stage().GetPrimAtPath("/nomad/Rim")))),
+      "a new Nomad light reaches the stage without touching the node")
 
 # an instance must share the original's material, not lose it
 instance_matrix = list(convert.IDENTITY)
@@ -229,9 +368,9 @@ copied = lop.stage()
 copy_prim = copied.GetPrimAtPath("/nomad/Sculpt_Copy")
 copy_material = UsdShade.MaterialBindingAPI(copy_prim).GetDirectBinding().GetMaterial()
 check(bool(copy_material), "the instance has a material bound")
-check(copy_material.GetPath() == bound.GetPath(),
+check(copy_material.GetPath().pathString == material_path,
       "and it is the original's material, not a bare one: %s vs %s"
-      % (copy_material.GetPath(), bound.GetPath()))
+      % (copy_material.GetPath(), material_path))
 materials_scope = copied.GetPrimAtPath("/nomad/Materials")
 check(len(list(materials_scope.GetChildren())) == 1,
       "one material is authored for both, not one per instance")
@@ -267,13 +406,28 @@ image = find_image()
 check(image.GetInput("file").Get().path == cached,
       "and it points at the cached blob: %s" % image.GetInput("file").Get().path)
 
-# a second light must show up without anyone touching the node
-revision = lop.evalParm("revision")
-nomad.send({"type": "light", "link_id": "l2", "name": "Rim", "light_type": "directional",
-            "intensity": 2.0, "world_matrix": list(convert.IDENTITY)})
-check(wait(link, lambda: lop.evalParm("revision") != revision), "the LOP's revision is bumped")
-check(wait(link, lambda: bool(UsdLux.DistantLight(lop.stage().GetPrimAtPath("/nomad/Rim")))),
-      "the LOP recooked and the new light is on the stage")
+scene_folders = []
+for scene_name in ("scene.hip", "moved.hip"):
+    scene_folders.append(tempfile.mkdtemp(prefix="nomad_link_hip_",
+                                          dir=hou.text.expandString("$HOUDINI_TEMP_DIR")))
+    hou.hipFile.save(os.path.join(scene_folders[-1], scene_name))
+    beside = os.path.join(scene_folders[-1], "tex", "nomad_link")
+    check(wait(link, lambda: os.path.dirname(find_image().GetInput("file").Get().path) == beside),
+          "after saving %s the material's texture is in $HIP/tex/nomad_link" % scene_name)
+    placed = find_image().GetInput("file").Get().path
+    check(os.path.basename(placed).startswith("Sculpt_color_") and placed.endswith(".png")
+          and open(placed, "rb").read() == PNG,
+          "named geo_channel_id, byte for byte: %s" % os.path.basename(placed))
+check([getattr(c, "__name__", "") for c in hou.hipFile.eventCallbacks()].count("_after_save") == 1,
+      "one save callback, however often the LOP cooks")
+
+nomad.send({"type": "material", "mesh_id": "m1", "material": {"roughness": 0.6}})
+check(wait(link, lambda: roughness_is(0.6)),
+      "Nomad's material change rebuilt the builder and reached the stage")
+
+check(lop.node("build").inputs() == (lop.node("materials"),)
+      and lop.node("output0").inputs() == (lop.node("build"),),
+      "materials, then the scene: a mesh change does not recook the library")
 
 # Clear Cache: the cache is a session singleton, so a node cannot own its reset
 check(len(link.meshes) > 0 and len(link.textures) > 0, "there is something to clear")
@@ -306,5 +460,27 @@ check(nomad.first("mesh_full")[0]["mesh_id"] != "nomad_side_id",
 check(copy.evalParm("meshid") == "", "its inherited id was cleared")
 check(node_out.evalParm("meshid") == "nomad_side_id", "the original's id is untouched")
 
+# the Post COP is Nomad's compose/final shaders: Khronos rolls a 1.63 highlight off to 0.946
+copnet = hou.node("/img").createNode("copnet")
+flat = copnet.createNode("constant")
+flat.parm("signature").set("f4")
+flat.parmTuple("f4").set((1.6316, 1.6316, 1.6316, 1.0))
+post = copnet.createNode("nomad_link_post")
+post.setInput(0, flat, 0)
+khronos = post.layer().bufferIndexV4(0, 0)
+check(not post.errors() and abs(khronos[0] - 0.9463) < 1e-3 and khronos[3] == 1.0,
+      "Nomad's post-off look (Khronos) on a 1.63 highlight: %.4f" % khronos[0])
+post.parm("mode").set(-1)
+check(abs(post.layer().bufferIndexV4(0, 0)[0] - 1.0) < 1e-6, "tone mapping off clips at 1")
+post.parm("mode").set(0)
+post.parm("threshold").set(0.25)
+post.parm("intensity").set(1.0)
+bloomed = post.layer().bufferIndexV4(0, 0)[0]
+check(not post.errors() and bloomed > 1.0 - 1e-6,
+      "bloom runs (stock Resample + Blur pyramid) and only adds light: %.4f" % bloomed)
+copnet.destroy()
+
 link.disconnect()
+for folder in scene_folders:
+    shutil.rmtree(folder, ignore_errors=True)
 print("\nall good")

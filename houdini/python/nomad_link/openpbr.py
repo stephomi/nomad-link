@@ -1,358 +1,272 @@
 # SPDX-License-Identifier: MIT
-"""Nomad materials as MaterialX OpenPBR, for Karma.
-
-UsdPreviewSurface has nowhere to put most of Nomad's material block --
-subsurface, refraction, absorption, reflectance -- and no multiply node, so it
-cannot express "material colour times vertex paint times texture" and has to
-pick one source per channel. OpenPBR covers the parameters, and MaterialX's
-`multiply` and `geompropvalue` nodes cover the compositing.
-
-Verified against MaterialX 1.39.5 as shipped with Houdini 22.
-
-Approximate mappings, flagged because they are judgement calls rather than
-translations -- see MAPPING_NOTES:
-
-    reflectance      -> specular_weight     (Nomad's 0.5 = 4% F0 = weight 1.0)
-    absorption       -> transmission_depth  (Beer-Lambert distance, inverted)
-    interior roughness                      (no OpenPBR equivalent; kept as data)
-"""
+import json
 import math
 
-from pxr import Gf, Sdf, UsdShade
+import hou
 
-SURFACE = "ND_open_pbr_surface_surfaceshader"
-MULTIPLY_COLOR = "ND_multiply_color3"
-GEOMPROP_COLOR = "ND_geompropvalue_color3"
-GEOMPROP_FLOAT = "ND_geompropvalue_float"
-IMAGE_COLOR = "ND_image_color3"
-IMAGE_FLOAT = "ND_image_float"
-GEOMPROP_UV = "ND_geompropvalue_vector2"
-LUMINANCE = "ND_luminance_color3"
-MULTIPLY_FLOAT = "ND_multiply_float"
-MULTIPLY_UV = "ND_multiply_vector2"
-ROTATE_UV = "ND_rotate2d_vector2"
-ADD_UV = "ND_add_vector2"
-EXTRACT = "ND_extract_color3"
+from . import convert, layers
 
-# Nomad's subsurface reads about twice as strong as OpenPBR's at the same weight,
-# from comparing a character against Nomad's own render. One constant, so it can be
-# overridden (nomad_link.openpbr.SUBSURFACE_WEIGHT = ...) without editing this file.
+SURFACE = "mtlxopen_pbr_surface"
 SUBSURFACE_WEIGHT = 0.5
-
-# An additive material has no PBR equivalent: it is approximated as unlit emission
-# whose opacity follows the image's luminance, so black is transparent and bright
-# areas add light. This is the emission level that approximation uses.
 ADDITIVE_EMISSION = 1.0
+ADDRESS = {"repeat": "periodic", "clamp": "clamp", "mirror": "mirror"}
+IMAGE_SIGNATURE = {"Color3f": "color3", "Float": "default", "Normal3f": "vector3"}
+SIGNATURE = {"color": "color3", "float": "default"}
+KEPT = ("material_type", "refraction_interior_roughness", "shadow_color", "always_unlit",
+        "flip_culling", "translucency", "translucency_factor")
 
 MAPPING_NOTES = {
     "reflectance": "specular_weight = reflectance * 2, so Nomad's 0.5 default becomes 1.0",
     "absorption": "transmission_depth = 1 / absorption_factor; Nomad's absorption is a "
                   "density, OpenPBR's is a distance",
-    "refraction_interior_roughness": "no OpenPBR input; kept in customData",
+    "refraction_interior_roughness": "no OpenPBR input; kept in the builder's comment",
     "material_type": "additive is approximated as unlit emission with luminance-driven "
-                     "opacity; dithering and shadow_catcher have no equivalent",
+                     "opacity (ADDITIVE_EMISSION); dithering and shadow_catcher have no "
+                     "equivalent",
     "subsurface_depth": "absent means Nomad's 0.15 default, negative means auto and the "
                         "magnitude is used; OpenPBR's own default radius is 1.0, a metre",
     "translucency": "defaults to true on every material, so it does NOT drive subsurface; "
                     "only material_type == subsurface scatters",
-    "subsurface_weight": "scaled by SUBSURFACE_WEIGHT (0.5), matched by eye against "
-                         "Nomad's render rather than derived",
+    "subsurface_weight": "scaled by SUBSURFACE_WEIGHT (0.5): Nomad's subsurface reads about "
+                         "twice as strong as OpenPBR's at the same weight, matched by eye",
     "subsurface_color": "Nomad's is a bleed-through tint, OpenPBR's is the scattering "
                         "albedo: the tint goes to subsurface_radius_scale and the albedo "
                         "follows base_color",
-}
-
-# scalar Nomad value -> OpenPBR input. Vertex paint or a texture replaces these
-# (PROTOCOL.md section 10), colour is the only channel that multiplies.
-SCALARS = (
-    ("roughness", "specular_roughness"),
-    ("metalness", "base_metalness"),
-    ("opacity", "geometry_opacity"),
-    ("refraction_ior", "specular_ior"),
-)
-# nomad paint channel -> (mesh key, primvar, OpenPBR input)
-PAINT = {
-    "roughness": ("rough", "rough", "specular_roughness"),
-    "metalness": ("metallic", "metallic", "base_metalness"),
-    "opacity": ("alpha", "displayOpacity", "geometry_opacity"),
-}
-TEXTURE_INPUTS = {
-    "roughness": "specular_roughness",
-    "metalness": "base_metalness",
-    "opacity": "geometry_opacity",
-    "emissive": "emission_color",
+    "occlusion": "no OpenPBR input, and Karma computes occlusion as it renders, so the "
+                 "texture is left out",
+    "displacement": "height = factor x the import scale, and Karma scales it with the "
+                    "object's transform, as Nomad does for object units; world units "
+                    "(world: true) get the same, exact only on an unscaled object",
 }
 
 
-def author(stage, path, block, textures, mesh=None):
-    """Author an OpenPBR material at `path`. Returns the UsdShade.Material."""
-    material = UsdShade.Material.Define(stage, path)
-    shader = UsdShade.Shader.Define(stage, path + "/OpenPBR")
-    shader.CreateIdAttr(SURFACE)
-    # Karma reads the mtlx render context
-    material.CreateSurfaceOutput("mtlx").ConnectToSource(shader.ConnectableAPI(), "out")
+def author(builder, block, textures, mesh=None, scale=1.0):
+    """Fill a USD MaterialX Builder from a Nomad material block; returns its OpenPBR Surface."""
+    for child in builder.children():
+        if child.type().name() in ("mtlxstandard_surface", "mtlxdisplacement"):
+            child.destroy()
+    shader = _node(builder, SURFACE, "OpenPBR")
+    builder.node("surface_output").setInput(0, shader)
 
-    channels = block.get("textures") or {}
-    available = {name: textures[channel["texture_id"]]
-                 for name, channel in channels.items()
-                 if textures.get(channel.get("texture_id"))}
-
-    base = _base_color(stage, path, shader, block, mesh, available)
-    _scalars(stage, path, shader, block, mesh, available)
+    available = layers.available(block, textures)
+    graph = Graph(builder, shader)
+    base, alpha = layers.base_color(graph, block, mesh, available)
+    layers.scalars(graph, block, mesh, available, alpha)
+    _specular(shader, block)
+    _normal(builder, shader, block, available)
     _transmission(shader, block)
     _subsurface(shader, block, base)
     if block.get("material_type") == "additive":
-        _additive(stage, path, shader, block, base)
-    _emission(shader, block)
+        _additive(builder, shader, block, base)
+    _emission(builder, shader, block, available)
+    _displacement(builder, block, available, scale)
 
-    kept = {key: value for key, value in block.items()
-            if key in ("material_type", "refraction_interior_roughness", "shadow_color",
-                       "always_unlit", "flip_culling", "translucency", "translucency_factor")}
-    if kept:
-        material.GetPrim().SetCustomDataByKey("nomad:material", kept)
-    return material
+    kept = {key: value for key, value in block.items() if key in KEPT}
+    builder.setComment("Nomad: " + json.dumps(kept, sort_keys=True) if kept else "")
+    builder.layoutChildren()
+    return shader
 
 
-def _shader(stage, path, name, node_id):
-    node = UsdShade.Shader.Define(stage, "%s/%s" % (path, name))
-    node.CreateIdAttr(node_id)
+class Graph:
+    """layers' rules as MtlX VOPs on one USD MaterialX Builder and its OpenPBR Surface."""
+
+    def __init__(self, builder, shader):
+        self.builder, self.shader = builder, shader
+
+    @staticmethod
+    def is_node(source):
+        return isinstance(source, hou.VopNode)
+
+    def combine(self, name, kind, first, second, mix=None):
+        return _combine(self.builder, name, SIGNATURE[kind], first, second, mix)
+
+    def constant(self, name, kind, value):
+        return _node(self.builder, "mtlxconstant", name, SIGNATURE[kind], value=value)
+
+    def paint(self, row, fallback):
+        """The vertex paint primvar, or `fallback` where a renderer cannot find it."""
+        kind = layers.KIND[row.value_type]
+        name = "paint" if row.name == "color" else row.name + "_paint"
+        return _node(self.builder, "mtlxgeompropvalue", name,
+                     SIGNATURE[kind] if kind == "color" else None,
+                     geomprop=row.primvar, default=fallback)
+
+    def texture(self, row, blob, channel=None, rgba=False):
+        """(colour or value, alpha): a MtlX Image, split into rgb and alpha when RGBA."""
+        image = _texture(self.builder, row, blob, channel, rgba)
+        if not rgba:
+            return image, None
+        alpha = _node(self.builder, "mtlxextract", "color_alpha", "color4", index=3,
+                      **{"in": image})
+        return _node(self.builder, "mtlxconvert", "color_rgb", "color4color3",
+                     **{"in": image}), alpha
+
+    def feed(self, row, source):
+        _feed(self.shader, row.openpbr, source)
+
+
+def _node(builder, kind, name, signature=None, **inputs):
+    """A MtlX VOP: inputs wired, then its signature (wiring changes it), then values set."""
+    node = builder.createNode(kind, name)
+    wired = {key: source for key, source in inputs.items() if isinstance(source, hou.VopNode)}
+    for key, source in wired.items():
+        node.setNamedInput(key, source, "out")
+    if signature is not None and node.parm("signature") is not None:
+        node.parm("signature").set(signature)
+    for key, value in inputs.items():
+        if key not in wired:
+            _feed(node, key, value)
     return node
 
 
-def _uv_reader(stage, path, cache):
-    """One st reader shared by every texture on this material."""
-    if "uv" not in cache:
-        node = _shader(stage, path, "st", GEOMPROP_UV)
-        node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set("st")
-        node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
-        cache["uv"] = node
-    return cache["uv"]
+def _feed(node, name, source):
+    """`source` into input `name`: a node is wired by its `out`, a value set on the parm."""
+    if isinstance(source, hou.VopNode):
+        node.setNamedInput(name, source, "out")
+        return
+    signature = node.parm("signature").evalAsString() if node.parm("signature") else "default"
+    parm = node.parmTuple("%s_%s" % (name, signature)) if signature != "default" else None
+    parm = parm or node.parmTuple(name)
+    values = tuple(source) if isinstance(source, (tuple, list)) else (source,)
+    parm.set(values[:len(parm)])
 
 
-ADDRESS = {"repeat": "periodic", "clamp": "clamp", "mirror": "mirror"}
+def _combine(builder, name, signature, first, second, mix=None):
+    """first x second, or with `mix` a MtlX Mix: first x (1 - mix) + second x mix."""
+    if mix is None:
+        return _node(builder, "mtlxmultiply", name, signature, in1=first, in2=second)
+    return _node(builder, "mtlxmix", name, signature, bg=first, fg=second, mix=mix)
 
 
-def _uv_transform(stage, path, name, channel, source):
-    """Nomad's per-channel uv offset/scale/rotation, in USD's v-up space.
+def _uv_reader(builder):
+    """The builder's one MtlX Texcoord, shared by every texture on the material."""
+    return builder.node("texcoord") or _node(builder, "mtlxtexcoord", "texcoord", "vector2")
 
-    Nomad applies T + Rz(-r).S.uv in its own v-down space. Flipping v (which we
-    do when authoring st) turns that into T' + Rz(r).S'.uv with T' = (Tx, 1-Ty)
-    and S' = (Sx, -Sy) -- the same algebra the Blender client uses.
-    """
-    offset = [float(v) for v in (channel.get("offset") or (0.0, 0.0))[:2]]
-    scale = [float(v) for v in (channel.get("scale") or (1.0, 1.0))[:2]]
-    rotation = float(channel.get("rotation", 0.0))
-    if offset == [0.0, 0.0] and scale == [1.0, 1.0] and rotation == 0.0:
+
+def _uv_transform(builder, name, channel, source):
+    """convert.uv_transform as multiply, rotate2d (it turns by minus its amount), add."""
+    transform = convert.uv_transform(channel)
+    if transform is None:
         return source
-
-    # the v flip makes the scale (Sx, -Sy), so it is always authored
-    node = _shader(stage, path, name + "_uv_scale", MULTIPLY_UV)
-    node.CreateInput("in1", Sdf.ValueTypeNames.Float2).ConnectToSource(
-        source.ConnectableAPI(), "out")
-    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(scale[0], -scale[1]))
-    node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
-    result = node
+    translation, scale, rotation = transform
+    result = _node(builder, "mtlxmultiply", name + "_uv_scale", "vector2", in1=source, in2=scale)
     if rotation:
-        node = _shader(stage, path, name + "_uv_rotate", ROTATE_UV)
-        node.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(
-            result.ConnectableAPI(), "out")
-        node.CreateInput("amount", Sdf.ValueTypeNames.Float).Set(math.degrees(rotation))
-        node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
-        result = node
-    node = _shader(stage, path, name + "_uv_offset", ADD_UV)
-    node.CreateInput("in1", Sdf.ValueTypeNames.Float2).ConnectToSource(
-        result.ConnectableAPI(), "out")
-    node.CreateInput("in2", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(offset[0], 1.0 - offset[1]))
-    node.CreateOutput("out", Sdf.ValueTypeNames.Float2)
-    return node
+        result = _node(builder, "mtlxrotate2d", name + "_uv_rotate", "default",
+                       amount=-math.degrees(rotation), **{"in": result})
+    return _node(builder, "mtlxadd", name + "_uv_offset", "vector2", in1=result, in2=translation)
 
 
-def _texture(stage, path, name, blob, colour, cache, channel=None):
-    node = _shader(stage, path, name + "_texture", IMAGE_COLOR if colour else IMAGE_FLOAT)
-    node.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(blob["path"])
-    source = _uv_reader(stage, path, cache)
+def _texture(builder, row, blob, channel=None, rgba=False):
+    """A MtlX Image of `row`'s channel on its uv chain; RGBA when its alpha is wanted."""
+    signature = "color4" if rgba else IMAGE_SIGNATURE[row.value_type]
+    node = _node(builder, "mtlximage", row.name + "_texture", signature, file=blob["path"])
+    source = _uv_reader(builder)
     if channel:
-        source = _uv_transform(stage, path, name, channel, source)
-        node.CreateInput("uaddressmode", Sdf.ValueTypeNames.String).Set(
-            ADDRESS.get(channel.get("wrap_s"), "periodic"))
-        node.CreateInput("vaddressmode", Sdf.ValueTypeNames.String).Set(
-            ADDRESS.get(channel.get("wrap_t"), "periodic"))
-    node.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(
-        source.ConnectableAPI(), "out")
-    node.CreateOutput("out", Sdf.ValueTypeNames.Color3f if colour
-                      else Sdf.ValueTypeNames.Float)
+        source = _uv_transform(builder, row.name, channel, source)
+        _feed(node, "uaddressmode", ADDRESS.get(channel.get("wrap_s"), "periodic"))
+        _feed(node, "vaddressmode", ADDRESS.get(channel.get("wrap_t"), "periodic"))
+    _feed(node, "texcoord", source)
     return node
 
 
-def _base_color(stage, path, shader, block, mesh, available):
-    """colour = material tint x vertex paint x texture, the way Nomad composites."""
-    cache = {}
-    sources = []
-    tint = block.get("color")
-    painted = mesh is not None and "color" in mesh
-    textured = "color" in available
-
-    if tint is not None and (list(tint[:3]) != [1.0, 1.0, 1.0] or not (painted or textured)):
-        constant = _shader(stage, path, "base_tint", "ND_constant_color3")
-        constant.CreateInput("value", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*tint[:3]))
-        constant.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        sources.append(constant)
-    if painted:
-        paint = _shader(stage, path, "paint", GEOMPROP_COLOR)
-        paint.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set("displayColor")
-        paint.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        sources.append(paint)
-    if textured:
-        sources.append(_texture(stage, path, "color", available["color"], True, cache,
-                                (block.get("textures") or {}).get("color")))
-
-    if not sources:
-        return None
-    result = sources[0]
-    for index, node in enumerate(sources[1:]):
-        combine = _shader(stage, path, "base_mix%d" % index, MULTIPLY_COLOR)
-        combine.CreateInput("in1", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            result.ConnectableAPI(), "out")
-        combine.CreateInput("in2", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            node.ConnectableAPI(), "out")
-        combine.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-        result = combine
-    shader.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-        result.ConnectableAPI(), "out")
-    return result
-
-
-def _scalars(stage, path, shader, block, mesh, available):
-    """Texture beats paint beats the material value, per the protocol."""
-    cache = {}
-    for nomad_key, target in SCALARS:
-        paint = PAINT.get(nomad_key)
-        if nomad_key in available:
-            node = _texture(stage, path, nomad_key, available[nomad_key], False, cache,
-                            (block.get("textures") or {}).get(nomad_key))
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).ConnectToSource(
-                node.ConnectableAPI(), "out")
-        elif paint and mesh is not None and paint[0] in mesh:
-            node = _shader(stage, path, nomad_key + "_paint", GEOMPROP_FLOAT)
-            node.CreateInput("geomprop", Sdf.ValueTypeNames.String).Set(paint[1])
-            node.CreateOutput("out", Sdf.ValueTypeNames.Float)
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).ConnectToSource(
-                node.ConnectableAPI(), "out")
-        elif nomad_key in block:
-            shader.CreateInput(target, Sdf.ValueTypeNames.Float).Set(float(block[nomad_key]))
-
+def _specular(shader, block):
+    if "refraction_ior" in block:
+        _feed(shader, "specular_ior", float(block["refraction_ior"]))
     if "reflectance" in block:
-        # Nomad's 0.5 is the 4% F0 default, which is specular_weight 1.0
-        weight = max(0.0, min(2.0, float(block["reflectance"]) * 2.0))
-        shader.CreateInput("specular_weight", Sdf.ValueTypeNames.Float).Set(weight)
+        _feed(shader, "specular_weight", max(0.0, min(2.0, float(block["reflectance"]) * 2.0)))
+
+
+def _normal(builder, shader, block, available):
+    """A tangent-space normal texture through MtlX Normalmap into geometry_normal."""
+    row = convert.CHANNEL_BY_NAME["normal"]
+    if row.name not in available:
+        return
+    channel = block["textures"][row.name]
+    image = _texture(builder, row, available[row.name], channel)
+    normal = _node(builder, "mtlxnormalmap", "normal_map", "vector2",
+                   scale=convert.normal_scale(channel), **{"in": image})
+    _feed(shader, row.openpbr, normal)
 
 
 def _transmission(shader, block):
     if block.get("material_type") != "refraction":
         return
-    shader.CreateInput("transmission_weight", Sdf.ValueTypeNames.Float).Set(1.0)
+    _feed(shader, "transmission_weight", 1.0)
     if "refraction_surface_roughness" in block:
-        shader.CreateInput("specular_roughness", Sdf.ValueTypeNames.Float).Set(
-            float(block["refraction_surface_roughness"]))
+        _feed(shader, "specular_roughness", float(block["refraction_surface_roughness"]))
     if block.get("absorption_enable"):
-        colour = block.get("absorption_color", [1.0, 1.0, 1.0])
-        shader.CreateInput("transmission_color", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*colour[:3]))
+        _feed(shader, "transmission_color", tuple(block.get("absorption_color", [1, 1, 1])[:3]))
         factor = float(block.get("absorption_factor", 1.0))
-        # Nomad gives a density, OpenPBR wants the distance light travels
-        shader.CreateInput("transmission_depth", Sdf.ValueTypeNames.Float).Set(
-            1.0 / factor if factor > 1e-6 else 0.0)
+        _feed(shader, "transmission_depth", 1.0 / factor if factor > 1e-6 else 0.0)
 
 
 def _subsurface(shader, block, base=None):
-    """Only material_type "subsurface" scatters.
-
-    `translucency` defaults to true on every Nomad material, so treating it as
-    subsurface turns scattering on for the whole scene.
-
-    Nomad's subsurface_color is the tint of the light that bleeds through, but
-    OpenPBR's subsurface_color is the scattering *albedo* -- setting one from
-    the other washes the whole surface with that colour (a red head, for skin).
-    The tint belongs on subsurface_radius_scale, which is per-channel scatter
-    distance and whose own default (1, 0.5, 0.25) is skin-shaped. The scattering
-    albedo then follows the surface: base colour and vertex paint.
-    """
+    """Only material_type subsurface scatters; Nomad's tint sets the radius (MAPPING_NOTES)."""
     if block.get("material_type") != "subsurface":
         return
     weight = max(0.0, min(1.0, float(block.get("translucency_factor", 1.0))))
-    shader.CreateInput("subsurface_weight", Sdf.ValueTypeNames.Float).Set(
-        weight * SUBSURFACE_WEIGHT)
-
+    _feed(shader, "subsurface_weight", weight * SUBSURFACE_WEIGHT)
     colour = block.get("subsurface_color")
     if colour is not None:
         values = [max(0.0, float(channel)) for channel in colour[:3]]
         peak = max(values) or 1.0
-        shader.CreateInput("subsurface_radius_scale", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*[value / peak for value in values]))
+        _feed(shader, "subsurface_radius_scale", tuple(value / peak for value in values))
     if base is not None:
-        shader.CreateInput("subsurface_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-            base.ConnectableAPI(), "out")
-    # Only edited fields travel, so an absent depth means Nomad's own default
-    # (0.15). Negative means auto, where the magnitude is the best guess we have.
-    # Anything is better than OpenPBR's default radius of 1.0, which is a metre.
+        _feed(shader, "subsurface_color", base)
     depth = abs(float(block.get("subsurface_depth", 0.15))) or 0.15
-    shader.CreateInput("subsurface_radius", Sdf.ValueTypeNames.Float).Set(depth)
+    _feed(shader, "subsurface_radius", depth)
 
 
-def _additive(stage, path, shader, block, base):
-    """Approximate Nomad's additive blending: unlit, black transparent, bright adds.
-
-    There is no additive mode in a PBR surface, so: no diffuse and no specular
-    response, the image drives emission, and opacity follows the image's
-    luminance so dark areas let the background through unchanged.
-    """
-    shader.CreateInput("base_weight", Sdf.ValueTypeNames.Float).Set(0.0)
-    shader.CreateInput("specular_weight", Sdf.ValueTypeNames.Float).Set(0.0)
-    shader.CreateInput("emission_luminance", Sdf.ValueTypeNames.Float).Set(ADDITIVE_EMISSION)
-
-    # the material's own opacity scales the whole effect, as it does in Nomad
+def _additive(builder, shader, block, base):
+    """Nomad's additive blending as unlit emission whose opacity follows the luminance."""
+    _feed(shader, "base_weight", 0.0)
+    _feed(shader, "specular_weight", 0.0)
+    _feed(shader, "emission_luminance", ADDITIVE_EMISSION)
     opacity = float(block.get("opacity", 1.0))
-
-    if base is None:  # a flat colour with no texture or paint behind it
+    if base is None:
         colour = block.get("color") or [1.0, 1.0, 1.0]
-        shader.CreateInput("emission_color", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*colour[:3]))
+        _feed(shader, "emission_color", tuple(colour[:3]))
         luminance = 0.2126 * colour[0] + 0.7152 * colour[1] + 0.0722 * colour[2]
-        shader.CreateInput("geometry_opacity", Sdf.ValueTypeNames.Float).Set(
-            float(luminance) * opacity)
+        _feed(shader, "geometry_opacity", float(luminance) * opacity)
         return
-
-    shader.CreateInput("emission_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-        base.ConnectableAPI(), "out")
-    # geometry_opacity is a float, so the colour has to be reduced before it can drive it
-    luminance = _shader(stage, path, "additive_luminance", LUMINANCE)
-    luminance.CreateInput("in", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-        base.ConnectableAPI(), "out")
-    luminance.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-    channel = _shader(stage, path, "additive_opacity", EXTRACT)
-    channel.CreateInput("in", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-        luminance.ConnectableAPI(), "out")
-    channel.CreateInput("index", Sdf.ValueTypeNames.Int).Set(0)
-    channel.CreateOutput("out", Sdf.ValueTypeNames.Float)
-    source = channel
+    _feed(shader, "emission_color", base)
+    luminance = _node(builder, "mtlxluminance", "additive_luminance", "default", **{"in": base})
+    source = _node(builder, "mtlxextract", "additive_opacity", "default", index=0,
+                   **{"in": luminance})
     if opacity != 1.0:
-        scaled = _shader(stage, path, "additive_opacity_scale", MULTIPLY_FLOAT)
-        scaled.CreateInput("in1", Sdf.ValueTypeNames.Float).ConnectToSource(
-            channel.ConnectableAPI(), "out")
-        scaled.CreateInput("in2", Sdf.ValueTypeNames.Float).Set(opacity)
-        scaled.CreateOutput("out", Sdf.ValueTypeNames.Float)
-        source = scaled
-    shader.CreateInput("geometry_opacity", Sdf.ValueTypeNames.Float).ConnectToSource(
-        source.ConnectableAPI(), "out")
+        source = _combine(builder, "additive_opacity_scale", "default", source, opacity)
+    _feed(shader, "geometry_opacity", source)
 
 
-def _emission(shader, block):
-    channel = (block.get("textures") or {}).get("emissive") or {}
+def _emission(builder, shader, block, available):
+    """Emission colour is the emissive texture times its factor; its strength is the luminance."""
+    row = convert.CHANNEL_BY_NAME["emissive"]
+    channel = (block.get("textures") or {}).get(row.name) or {}
     strength = float(channel.get("strength", 0.0))
-    if strength > 0.0:
-        shader.CreateInput("emission_luminance", Sdf.ValueTypeNames.Float).Set(strength)
-        factor = channel.get("factor")
-        if isinstance(factor, (list, tuple)):
-            shader.CreateInput("emission_color", Sdf.ValueTypeNames.Color3f).Set(
-                Gf.Vec3f(*[float(f) for f in factor[:3]]))
+    if strength <= 0.0:
+        return
+    _feed(shader, "emission_luminance", strength)
+    factor = channel.get("factor")
+    tint = tuple(float(f) for f in factor[:3]) if isinstance(factor, (list, tuple)) else None
+    if row.name not in available:
+        if tint is not None:
+            _feed(shader, row.openpbr, tint)
+        return
+    source = _texture(builder, row, available[row.name], channel)
+    if tint is not None and tint != (1.0, 1.0, 1.0):
+        source = _combine(builder, "emissive_factor", "color3", source, tint)
+    _feed(shader, row.openpbr, source)
+
+
+def _displacement(builder, block, available, scale):
+    """(sample - mid) x height along the normal, into the builder's displacement output."""
+    row = convert.CHANNEL_BY_NAME["displacement"]
+    if row.name not in available:
+        return
+    channel = block["textures"][row.name]
+    mid, height = convert.displacement(channel, scale)
+    image = _texture(builder, row, available[row.name], channel)
+    centred = _node(builder, "mtlxsubtract", "displacement_centred", "default", in1=image, in2=mid)
+    node = _node(builder, "mtlxdisplacement", "Displacement", "default", displacement=centred,
+                 scale=height)
+    builder.node("displacement_output").setInput(0, node)

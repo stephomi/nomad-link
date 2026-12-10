@@ -14,45 +14,24 @@ Note there is no winding flip here, unlike the SOP path: USD's default
 
 Nothing here touches hou -- it takes a stage and the client's cache.
 """
+import functools
 import math
 import os
 
 import numpy
-from pxr import Gf, Sdf, Tf, UsdGeom, UsdLux, UsdShade, Vt
+from pxr import Gf, Sdf, Tf, UsdGeom, UsdLux, UsdRender, UsdShade, Vt
 
-from . import convert, openpbr
+from . import convert
 
 IDENTITY = convert.IDENTITY
 ROOT = "/nomad"
 MATERIALS = ROOT + "/Materials"
 
-# Nomad texture channel -> (UsdPreviewSurface input, value type, is colour)
-TEXTURE_INPUTS = {
-    "color": ("diffuseColor", Sdf.ValueTypeNames.Color3f, True),
-    "roughness": ("roughness", Sdf.ValueTypeNames.Float, False),
-    "metalness": ("metallic", Sdf.ValueTypeNames.Float, False),
-    "normal": ("normal", Sdf.ValueTypeNames.Normal3f, False),
-    "emissive": ("emissiveColor", Sdf.ValueTypeNames.Color3f, True),
-    "occlusion": ("occlusion", Sdf.ValueTypeNames.Float, False),
-    "opacity": ("opacity", Sdf.ValueTypeNames.Float, False),
-    "displacement": ("displacement", Sdf.ValueTypeNames.Float, False),
-}
-CHANNEL_SUFFIX = {"color": "rgb", "emissive": "rgb", "normal": "rgb"}
 WRAP = {"repeat": "repeat", "clamp": "clamp", "mirror": "mirror"}
 
 # Nomad paints per vertex, so a channel the user has painted must be read from a
 # primvar rather than taken from the material's single value:
-#   nomad channel -> (mesh key, primvar, reader id, value type, shader input)
-PAINT_CHANNELS = {
-    "color": ("color", "displayColor", "UsdPrimvarReader_float3",
-              Sdf.ValueTypeNames.Color3f, "diffuseColor"),
-    "opacity": ("alpha", "displayOpacity", "UsdPrimvarReader_float",
-                Sdf.ValueTypeNames.Float, "opacity"),
-    "roughness": ("rough", "rough", "UsdPrimvarReader_float",
-                  Sdf.ValueTypeNames.Float, "roughness"),
-    "metalness": ("metallic", "metallic", "UsdPrimvarReader_float",
-                  Sdf.ValueTypeNames.Float, "metallic"),
-}
+PAINT_CHANNELS = {row.name: row for row in convert.CHANNELS if row.key and row.preview}
 
 
 def _array(values, vt_type, dtype):
@@ -84,8 +63,9 @@ def unique_child(parent_path, name, taken):
 
 
 def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_lights=True,
-                 import_cameras=True, import_environment=True, light_scale=1.0,
-                 material_style="openpbr", environment_path=""):
+                 import_cameras=True, import_environment=True, import_postprocess=True,
+                 light_scale=1.0,
+                 material_style="bind", environment_path="", place=None):
     """Write everything the client has cached onto `stage`. Returns prim paths."""
     UsdGeom.Xform.Define(stage, ROOT)
     try:
@@ -94,26 +74,15 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
         pass  # a LOP edits a sublayer and cannot set stage metadata; Houdini is Y-up already
     written = []
     taken = set()
+    problems = []  # one bad object or material must not truncate the scene
 
     materials = {}
     keys = {}
     if import_materials:
         keys = material_keys(cache)
-        wanted = []
-        for key in keys.values():
-            if key not in wanted:
-                wanted.append(key)
-        if wanted:
-            UsdGeom.Scope.Define(stage, MATERIALS)
-        material_names = set()
-        for key in wanted:
-            mesh = cache.meshes.get(key)
-            block = cache.materials.get(key, {})
-            name = mesh["name"] if mesh else key
-            path = unique_child(MATERIALS, name, material_names)
-            builder = openpbr.author if material_style == "openpbr" else author_material
-            materials[key] = builder(stage, path, block, cache.textures, mesh)
-            written.append(path)
+        materials = author_materials(stage, cache, keys, scale=scale, material_style=material_style,
+                                     place=place, problems=problems)
+        written.extend(material.GetPath().pathString for material in materials.values())
 
     # objects nest under their parent when Nomad names one, else under /nomad
     entries = {}
@@ -133,10 +102,21 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
         entries.setdefault(link_id, ("group", group))
 
     if import_environment:
-        dome = author_environment(stage, getattr(cache, "display", {}), cache.textures,
+        display = getattr(cache, "display", {})
+        _key, texture_id = environment_value(display, "texture")
+        textures = placed_textures(cache.textures, [(texture_id, "Environment", "")], place)
+        dome = author_environment(stage, display, textures,
                                   light_scale=light_scale, search_path=environment_path)
         if dome is not None:
             written.append(dome.GetPath().pathString)
+        background = author_background(stage, display, dome)
+        if background is not None:
+            written.append(background.GetPath().pathString)
+
+    if import_postprocess:
+        filters = author_postprocess(stage, getattr(cache, "postprocess", {}))
+        if filters is not None:
+            written.append(filters.GetPath().pathString)
 
     children = {}
     for link_id, (_kind, entry) in entries.items():
@@ -153,13 +133,12 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
             order[link_id]))
 
     names = {"": taken}
-    problems = []
 
     def author_branch(parent_id, parent_path):
         for link_id in children.get(parent_id, ()):
             try:
                 path = author_one(parent_id, parent_path, link_id)
-            except Exception as exc:  # one bad object must not truncate the scene
+            except Exception as exc:
                 problems.append("%s: %s" % (entries[link_id][1].get("name", link_id), exc))
                 continue
             written.append(path)
@@ -212,6 +191,55 @@ def author_scene(stage, cache, *, scale=1.0, import_materials=True, import_light
 
 # ----------------------------------------------------------------------- mesh
 
+def material_entries(cache, keys, place=None):
+    """[(key, path, block, textures, mesh)] per material key, named after its mesh, uniquely."""
+    wanted = []
+    for key in keys.values():
+        if key not in wanted:
+            wanted.append(key)
+    entries = []
+    names = set()
+    for key in wanted:
+        mesh = cache.meshes.get(key)
+        block = cache.materials.get(key, {})
+        name = mesh["name"] if mesh else key
+        references = [(entry.get("texture_id"), name, channel)
+                      for channel, entry in (block.get("textures") or {}).items()]
+        entries.append((key, unique_child(MATERIALS, name, names), block,
+                        placed_textures(cache.textures, references, place), mesh))
+    return entries
+
+
+def author_materials(stage, cache, keys, scale=1.0, material_style="bind", place=None,
+                     problems=None):
+    """{key: UsdShade.Material} under MATERIALS: empty to bind to, or UsdPreviewSurface."""
+    entries = material_entries(cache, keys, place)
+    if entries:
+        UsdGeom.Scope.Define(stage, MATERIALS)
+    builder = {"preview": author_material, "bind": bind_material}[material_style]
+    materials = {}
+    for key, path, block, textures, mesh in entries:
+        try:
+            materials[key] = builder(stage, path, block, textures, mesh, scale=scale)
+        except Exception as exc:
+            if problems is not None:
+                problems.append("material %s: %s" % (path.rsplit("/", 1)[-1], exc))
+    return materials
+
+
+def bind_material(stage, path, *_args, **_kwargs):
+    """An empty Material at `path` for the meshes to bind to; a Material Library fills it."""
+    return UsdShade.Material.Define(stage, path)
+
+
+def placed_textures(textures, references, place):
+    """The referenced textures, each path from place(texture_id, owner, channel); all if no place."""
+    if place is None:
+        return textures
+    return {texture_id: dict(textures[texture_id], path=place(texture_id, owner, channel))
+            for texture_id, owner, channel in references if texture_id in textures}
+
+
 def report_problems(problems):
     """Anything odd hit while authoring. Overridden by the node side so it surfaces."""
     print("nomad_link: %d note(s) while authoring: %s"
@@ -229,7 +257,7 @@ def material_keys(cache):
     """
     # a painted mesh needs a material even when Nomad sent no material block
     painted = {mesh_id for mesh_id, mesh in cache.meshes.items()
-               if any(spec[0] in mesh for spec in PAINT_CHANNELS.values())}
+               if any(row.key in mesh for row in PAINT_CHANNELS.values())}
     by_geometry = {}
     for mesh_id in cache.order:
         mesh = cache.meshes.get(mesh_id)
@@ -283,22 +311,20 @@ def author_mesh(stage, path, mesh, scale=1.0, matrix_values=None):
         primvar = api.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray,
                                     UsdGeom.Tokens.faceVarying)
         primvar.Set(_array(uvs, Vt.Vec2fArray, "f4"))
-    if "color" in mesh:
-        primvar = api.CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray,
-                                    UsdGeom.Tokens.vertex)
-        primvar.Set(_array(mesh["color"], Vt.Vec3fArray, "f4"))
-    if "alpha" in mesh:
-        primvar = api.CreatePrimvar("displayOpacity", Sdf.ValueTypeNames.FloatArray,
-                                    UsdGeom.Tokens.vertex)
-        primvar.Set(_array(mesh["alpha"], Vt.FloatArray, "f4"))
-    for key in ("rough", "metallic", "mask", "density"):
-        if key in mesh:
-            primvar = api.CreatePrimvar(key, Sdf.ValueTypeNames.FloatArray,
-                                        UsdGeom.Tokens.vertex)
-            primvar.Set(_array(mesh[key], Vt.FloatArray, "f4"))
+    for row in convert.CHANNELS:
+        if row.primvar and row.key in mesh:
+            colour = row.size == 3
+            primvar = api.CreatePrimvar(row.primvar, Sdf.ValueTypeNames.Color3fArray if colour
+                                        else Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
+            primvar.Set(_array(mesh[row.key], Vt.Vec3fArray if colour else Vt.FloatArray, "f4"))
 
     if "face_group" in mesh:
         author_face_groups(geom, mesh)
+    if "face_hidden" in mesh:
+        # Nomad's hidden faces: USD's holeIndices are faces not drawn or rendered
+        hidden = numpy.flatnonzero(numpy.asarray(mesh["face_hidden"]))
+        if len(hidden):
+            geom.CreateHoleIndicesAttr(_array(hidden, Vt.IntArray, "i4"))
 
     prim.SetCustomDataByKey("nomad:mesh_id", mesh.get("mesh_id", ""))
     if mesh.get("locked"):
@@ -311,11 +337,12 @@ def author_face_groups(geom, mesh):
     """Nomad face groups become UsdGeomSubsets, one per group that has faces."""
     groups = numpy.asarray(mesh["face_group"], numpy.int32)
     names = list(mesh.get("face_group_names", ()))
+    taken = set()  # "Group 1" and "Group_1" are one identifier: each gets its own subset
     for index in numpy.unique(groups):
         faces = numpy.flatnonzero(groups == index)
         label = names[index] if index < len(names) else "group%d" % index
         subset = UsdGeom.Subset.CreateGeomSubset(
-            geom, Tf.MakeValidIdentifier(label), UsdGeom.Tokens.face,
+            geom, unique_child("", label, taken)[1:], UsdGeom.Tokens.face,
             _array(faces, Vt.IntArray, "i4"), "nomadFaceGroup",
         )
         subset.GetPrim().SetCustomDataByKey("nomad:face_group", int(index))
@@ -345,7 +372,7 @@ def scaled_matrix(values, scale):
 
 # ------------------------------------------------------------------- material
 
-def author_material(stage, path, block, textures, mesh=None):
+def author_material(stage, path, block, textures, mesh=None, scale=1.0):
     material = UsdShade.Material.Define(stage, path)
     shader = UsdShade.Shader.Define(stage, path + "/Preview")
     shader.CreateIdAttr("UsdPreviewSurface")
@@ -357,18 +384,16 @@ def author_material(stage, path, block, textures, mesh=None):
     textured = {name for name, channel in channels.items()
                 if textures.get(channel.get("texture_id"))}
     # likewise for vertex paint, which is what most Nomad sculpts actually carry
-    painted = {name for name, spec in PAINT_CHANNELS.items()
-               if name not in textured and mesh is not None and spec[0] in mesh}
+    painted = {name for name, row in PAINT_CHANNELS.items()
+               if name not in textured and mesh is not None and row.key in mesh}
     for name in painted:
         author_paint_reader(stage, path, shader, name)
 
-    colour = block.get("color")
-    if colour is not None and not {"color"} & (textured | painted):
-        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*colour[:3]))
-    for key, name in (("roughness", "roughness"), ("metalness", "metallic"),
-                      ("opacity", "opacity")):
-        if key in block and key not in textured and key not in painted:
-            shader.CreateInput(name, Sdf.ValueTypeNames.Float).Set(float(block[key]))
+    for name, row in PAINT_CHANNELS.items():
+        value = block.get(name)
+        if value is not None and name not in textured and name not in painted:
+            shader.CreateInput(row.preview, getattr(Sdf.ValueTypeNames, row.value_type)).Set(
+                Gf.Vec3f(*value[:3]) if row.size == 3 else float(value))
     if "refraction_ior" in block:
         shader.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(float(block["refraction_ior"]))
     if block.get("material_type") == "blending" or float(block.get("opacity", 1.0)) < 1.0:
@@ -381,7 +406,7 @@ def author_material(stage, path, block, textures, mesh=None):
         reader.CreateIdAttr("UsdPrimvarReader_float2")
         reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
         for name, channel in channels.items():
-            author_texture(stage, path, shader, reader, name, channel, textures)
+            author_texture(stage, path, shader, reader, name, channel, textures, scale)
 
     # Nomad extras UsdPreviewSurface cannot express, kept so nothing is silently lost
     extras = {key: value for key, value in block.items()
@@ -394,25 +419,27 @@ def author_material(stage, path, block, textures, mesh=None):
 
 def author_paint_reader(stage, path, shader, name):
     """Read a painted channel off the mesh's primvar instead of a flat value."""
-    _key, primvar, reader_id, value_type, shader_input = PAINT_CHANNELS[name]
+    row = PAINT_CHANNELS[name]
+    value_type = getattr(Sdf.ValueTypeNames, row.value_type)
     node = UsdShade.Shader.Define(stage, "%s/%s_paint" % (path, Tf.MakeValidIdentifier(name)))
-    node.CreateIdAttr(reader_id)
-    node.CreateInput("varname", Sdf.ValueTypeNames.Token).Set(primvar)
+    node.CreateIdAttr("UsdPrimvarReader_float3" if row.size == 3 else "UsdPrimvarReader_float")
+    node.CreateInput("varname", Sdf.ValueTypeNames.Token).Set(row.primvar)
     node.CreateOutput("result", value_type)
-    shader.CreateInput(shader_input, value_type).ConnectToSource(node.ConnectableAPI(), "result")
+    shader.CreateInput(row.preview, value_type).ConnectToSource(node.ConnectableAPI(), "result")
     return node
 
 
-def author_texture(stage, path, shader, reader, name, channel, textures):
-    target = TEXTURE_INPUTS.get(name)
+def author_texture(stage, path, shader, reader, name, channel, textures, scale=1.0):
+    row = convert.CHANNEL_BY_NAME.get(name)
     texture_id = channel.get("texture_id")
-    if target is None or not texture_id:
+    if row is None or row.preview is None or not texture_id:
         return
     blob = textures.get(texture_id)
     if blob is None:
         return  # not arrived yet; the client has asked for it and we recook on arrival
 
-    input_name, value_type, is_colour = target
+    input_name, value_type = row.preview, getattr(Sdf.ValueTypeNames, row.value_type)
+    is_colour = row.value_type == "Color3f"
     node = UsdShade.Shader.Define(stage, "%s/%s_texture" % (path, Tf.MakeValidIdentifier(name)))
     node.CreateIdAttr("UsdUVTexture")
     node.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(blob["path"])
@@ -422,15 +449,21 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
         "sRGB" if is_colour else "raw")
 
     factor = channel.get("factor")
-    if factor is not None:
+    if name == "normal":
+        # tangent normal to [-1, 1] (scale 2, bias -1); factor is x/y strength, neg_y flips green
+        x, y = convert.normal_scale(channel)
+        node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2.0 * x, 2.0 * y, 2.0, 1.0))
+        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(-x, -y, -1.0, 0.0))
+    elif name == "displacement":
+        mid, height = convert.displacement(channel, scale)
+        node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(height, height, height, 1.0))
+        bias = -mid * height
+        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(bias, bias, bias, 0.0))
+    elif factor is not None:
         values = [float(f) for f in factor] if isinstance(factor, (list, tuple)) else [float(factor)] * 3
         node.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
             Gf.Vec4f(values[0], values[1 % len(values)], values[2 % len(values)], 1.0))
-
-    if name == "displacement":
-        height = float(factor) if factor is not None else 1.0
-        bias = -float(channel.get("mid", 0.5)) * height
-        node.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(bias, bias, bias, 0.0))
 
     source = reader
     transform = uv_transform(stage, path, name, channel, reader)
@@ -439,28 +472,23 @@ def author_texture(stage, path, shader, reader, name, channel, textures):
     node.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
         source.ConnectableAPI(), "result")
 
-    suffix = CHANNEL_SUFFIX.get(name, "r")
+    suffix = "rgb" if row.size == 3 else "r"
     node.CreateOutput(suffix, value_type)
     shader.CreateInput(input_name, value_type).ConnectToSource(node.ConnectableAPI(), suffix)
 
 
 def uv_transform(stage, path, name, channel, reader):
     """Nomad's per-channel uv offset/scale/rotation as a UsdTransform2d."""
-    offset = channel.get("offset", [0.0, 0.0])
-    scale = channel.get("scale", [1.0, 1.0])
-    rotation = float(channel.get("rotation", 0.0))
-    if list(offset) == [0.0, 0.0] and list(scale) == [1.0, 1.0] and rotation == 0.0:
+    transform = convert.uv_transform(channel)
+    if transform is None:
         return None
+    translation, scale, rotation = transform
     node = UsdShade.Shader.Define(stage, "%s/%s_uv" % (path, Tf.MakeValidIdentifier(name)))
     node.CreateIdAttr("UsdTransform2d")
     node.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(
         reader.ConnectableAPI(), "result")
-    # our st is v-flipped relative to Nomad, which turns T + Rz(-r).S into
-    # T' + Rz(r).S' with T' = (Tx, 1-Ty) and S' = (Sx, -Sy)
-    node.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(float(offset[0]), 1.0 - float(offset[1])))
-    node.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(
-        Gf.Vec2f(float(scale[0]), -float(scale[1])))
+    node.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*translation))
+    node.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*scale))
     node.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(math.degrees(rotation))
     node.CreateOutput("result", Sdf.ValueTypeNames.Float2)
     return node
@@ -489,9 +517,9 @@ ENVIRONMENT_KEYS = {
     "exposure": ("environment_exposure", "env_exposure"),
     "rotation": ("environment_rotation", "env_rotation", "env_rotate",
                  "env_orientation", "env_angle"),
-    # Legacy display_config could point at the texture cache. Current custom
-    # environments use asset blobs, which this bridge does not advertise yet.
-    "texture": ("env_texture_id", "env_texture", "env_image", "env_map"),
+    # environment_id is an asset blob (PROTOCOL 10.3) the client fetches into the
+    # texture cache; the env_* keys are legacy display_config pointers into it.
+    "texture": ("environment_id", "env_texture_id", "env_texture", "env_image", "env_map"),
     "name": ("environment_name", "env_name", "env_preset", "env_id"),
     "enable": ("environment_enable", "env_enable", "env_visible", "show_env"),
     "blur": ("background_blur",),
@@ -537,22 +565,20 @@ def author_environment(stage, display, textures, light_scale=1.0, search_path=""
     _key, texture_id = environment_value(display, "texture")
     blob = textures.get(texture_id) if texture_id else None
     _key, name = environment_value(display, "name")
-    if blob is not None:
-        dome.CreateTextureFileAttr(blob["path"])
-    else:
-        found = find_hdri(name, search_path)
-        if found:
-            dome.CreateTextureFileAttr(found)
+    image = blob["path"] if blob is not None else find_hdri(name, search_path)
+    if image:
+        dome.CreateTextureFileAttr(image)
     dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
 
     _key, rotation = environment_value(display, "rotation")
-    if rotation:
-        # Nomad rotates the environment about up (+Y); USD wants an xform op
-        UsdGeom.Xformable(prim).AddRotateYOp().Set(math.degrees(float(rotation))
-                                                   if abs(float(rotation)) <= 6.284 else float(rotation))
+    # Nomad puts the image centre at -Z (PROTOCOL 10.1), Karma's latlong dome at +Z: a half
+    # turn, measured. Nomad's rotation turns the image right-handed about +Y, as USD's does.
+    UsdGeom.Xformable(prim).AddRotateYOp().Set(180.0 + float(rotation or 0.0))
 
     _key, enabled = environment_value(display, "enable")
-    if enabled is not None and not enabled:
+    # without its image a dome lights everything uniform white at full intensity,
+    # nothing like Nomad; Nomad names its built-in HDRIs but never sends them
+    if (enabled is not None and not enabled) or not image:
         UsdGeom.Imageable(prim).CreateVisibilityAttr(UsdGeom.Tokens.invisible)
 
     # keep the whole environment block: the key names are Nomad's, not the spec's,
@@ -565,14 +591,228 @@ def author_environment(stage, display, textures, light_scale=1.0, search_path=""
     return dome
 
 
+# ----------------------------------------------------------------- background
+
+def author_background(stage, display, environment=None):
+    """Nomad's background (PROTOCOL 10.1, 0.11.51) as a dome only the camera sees.
+
+    Diffuse and specular 0 keep it out of the lighting, which stays with the
+    environment dome; karma:light:renderlightgeo shows it to the camera. Linear and
+    radial gradients are screen-space in Nomad; a dome is world-space, so both
+    become the top-to-bottom gradient around the horizon, exact for a level camera.
+    """
+    kind = display.get("background_type")
+    if kind not in ("environment", "color", "gradient"):
+        return None
+    dome = UsdLux.DomeLight.Define(stage, ROOT + "/Background")
+    dome.CreateDiffuseAttr(0.0)
+    dome.CreateSpecularAttr(0.0)
+    dome.GetPrim().CreateAttribute("karma:light:renderlightgeo", Sdf.ValueTypeNames.Bool).Set(True)
+    dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
+    if kind == "environment":
+        image = environment.GetTextureFileAttr().Get() if environment else None
+        if not image:
+            UsdGeom.Imageable(dome.GetPrim()).CreateVisibilityAttr(UsdGeom.Tokens.invisible)
+            return dome
+        dome.CreateTextureFileAttr(image)
+        dome.CreateExposureAttr(math.log(max(float(display.get("background_exposure", 1.0)), 1e-12), 2.0))
+        _key, rotation = environment_value(display, "rotation")
+        UsdGeom.Xformable(dome.GetPrim()).AddRotateYOp().Set(180.0 + float(rotation or 0.0))
+    elif kind == "color":
+        dome.CreateColorAttr(Gf.Vec3f(*[float(v) for v in display.get("background_color", (0, 0, 0))[:3]]))
+    else:
+        dome.CreateTextureFileAttr(gradient_image(display.get("background_gradient_1", (0, 0, 0)),
+                                                  display.get("background_gradient_2", (0, 0, 0)),
+                                                  float(display.get("background_gradient_value", 0.0))))
+    return dome
+
+
+def gradient_image(top, bottom, value=0.0, rows=256):
+    """A latlong .hdr of Nomad's sky gradient (shaders/composer/gradient.frag): m = 0.5 - 0.5 y
+    from zenith (top) to nadir (bottom), bent by shiftValue, colours mixed in Oklab.
+    Named by its content, so an unchanged gradient is not rewritten."""
+    import hashlib
+    import tempfile
+    key = hashlib.sha1(repr(([float(c) for c in top[:3]], [float(c) for c in bottom[:3]],
+                             round(value, 6), rows, 2)).encode()).hexdigest()
+    folder = os.path.join(tempfile.gettempdir(), "nomad_link_backgrounds")
+    path = os.path.join(folder, key + ".hdr")
+    if os.path.exists(path):
+        return path
+    os.makedirs(folder, exist_ok=True)
+    theta = (numpy.arange(rows) + 0.5) / rows * math.pi          # 0 at the zenith
+    m = 0.5 - 0.5 * numpy.cos(theta)
+    if value > 0.0:
+        m = m ** (1.0 / max(1e-5, 1.0 - value))
+    elif value < 0.0:
+        m = 1.0 - (1.0 - m) ** (1.0 / max(1e-5, 1.0 + value))
+    a, b = _oklab(numpy.array(top[:3], "f8")), _oklab(numpy.array(bottom[:3], "f8"))
+    colours = _from_oklab(a + (b - a) * m[:, None])
+    width = 8
+    with open(path + ".tmp", "wb") as handle:
+        handle.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y %d +X %d\n" % (rows, width))
+        for colour in colours:
+            handle.write(_rgbe(colour) * width)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+_LMS = numpy.array([[0.4122214708, 0.5363325363, 0.0514459929],
+                    [0.2119034982, 0.6806995451, 0.1073969566],
+                    [0.0883024619, 0.2817188376, 0.6299787005]])
+_LAB = numpy.array([[0.2104542553, 0.7936177850, -0.0040720468],
+                    [1.9779984951, -2.4285922050, 0.4505937099],
+                    [0.0259040371, 0.7827717662, -0.8086757660]])
+
+
+def _oklab(rgb):
+    return _LAB @ numpy.cbrt(_LMS @ rgb)
+
+
+def _from_oklab(lab):
+    return (numpy.linalg.inv(_LMS) @ (numpy.linalg.inv(_LAB) @ lab.T) ** 3).T
+
+
+def _rgbe(colour):
+    peak = float(max(colour))
+    if peak < 1e-32:
+        return bytes(4)
+    mantissa, exponent = math.frexp(peak)
+    factor = mantissa * 256.0 / peak
+    return bytes([int(max(c, 0.0) * factor) for c in colour] + [exponent + 128])
+
+
+# ------------------------------------------------------------ post-processing
+
+# Nomad's post stack runs as the nomad_link_post COP (otls/nomad_link.hda, kernel in
+# post/nomad_post.cl) inside a HoudiniImageFilterList, which husk applies to renders and
+# the Karma viewport applies live. A Karma Render Settings LOP downstream declares
+# husk:orderedImageFilters without targets, so the targets authored here survive it.
+POST_LIST = "/Render/ImageFilter/NomadPost"
+POST_FILTER = POST_LIST + "/post"
+RENDER_SETTINGS = "/Render/rendersettings"   # the Karma Render Settings LOP's default
+POST_TONE_MODES = {"none": 0, "kajiya": 1, "agx": 2, "aces": 3}
+
+
+def post_parms(post):
+    """nomad_link_post parameter values for a postprocess_config dict (PROTOCOL 10.1)."""
+    def on(name):
+        return bool(post.get("postprocess_%s_enable" % name, False))
+
+    def value(name, default):
+        return float(post.get("postprocess_" + name, default))
+
+    parms = {"mode": 4, "exposure": 1.0, "saturation": 1.0, "contrast": 0.0, "chromatic": 0.0,
+             "sharpen": 0.0, "scanline": 0.0, "spacing": 1.0, "grain": 0.0, "vigsize": 0.0,
+             "vighard": 0.5, "vigcolor": (0.0, 0.0, 0.0), "intensity": 0.0, "radius": 0.6,
+             "threshold": 0.25, "bloomcolor": (1.0, 1.0, 1.0)}
+    if not post.get("postprocess_enable", False):
+        return parms  # Nomad's preview path: Khronos PBR Neutral straight on the shading
+    parms["mode"] = -1  # post on, tone off: plain sRGB, clipped
+    if on("tone"):
+        parms["mode"] = POST_TONE_MODES.get(str(post.get("postprocess_tone_mapping", "agx")), 0)
+        parms["exposure"] = value("tone_exposure", 1.0)
+        parms["saturation"] = value("tone_saturation", 1.0)
+        parms["contrast"] = value("tone_contrast", 0.0)
+    if on("bloom"):
+        parms["intensity"] = value("bloom_intensity", 1.0)
+        parms["radius"] = value("bloom_radius", 0.6)
+        parms["threshold"] = value("bloom_threshold", 0.25)
+        parms["bloomcolor"] = tuple(float(c) for c in post.get("postprocess_bloom_color",
+                                                                (1.0, 1.0, 1.0))[:3])
+    if on("chromatic"):
+        parms["chromatic"] = value("chromatic_factor", 0.5)
+    if on("sharpness"):
+        parms["sharpen"] = value("sharpness_factor", 0.5)
+    if on("scanline"):
+        parms["scanline"] = value("scanline_factor", 1.0)
+        parms["spacing"] = value("scanline_spacing", 1.0)
+    if on("grain"):
+        parms["grain"] = value("grain_factor", 0.25)
+    if on("vignette"):
+        parms["vigsize"] = value("vignette_size", 0.5)
+        parms["vighard"] = value("vignette_hardness", 0.5)
+        parms["vigcolor"] = tuple(float(c) for c in post.get("postprocess_vignette_color",
+                                                              (0.0, 0.0, 0.0))[:3])
+    return parms
+
+
+def author_postprocess(stage, post):
+    """Nomad's postprocess_config as a COP filter list on the render settings, or None."""
+    if not post:
+        return None  # nothing received: leave the image alone
+    names = Sdf.ValueTypeNames
+    uniform = Sdf.VariabilityUniform
+    filters = stage.DefinePrim(POST_LIST, "HoudiniImageFilterList")
+    filters.CreateAttribute("AOVs", names.Token, False, uniform).Set("list")
+    filters.CreateAttribute("AOVlist", names.StringArray, False, uniform).Set(["C"])  # beauty only
+    for scope, aov in (("depthscope", "depth"), ("albedoscope", "albedo"), ("normalscope", "N")):
+        filters.CreateAttribute(scope, names.String, False, uniform).Set(aov)
+    post_filter = stage.DefinePrim(POST_FILTER, "HoudiniImageFilter")
+    post_filter.CreateAttribute("type", names.String, False, uniform).Set("nomad_link_post")
+    post_filter.CreateAttribute("bypass", names.Bool, False, uniform).Set(False)
+    for name, parm in post_parms(post).items():
+        if name == "mode":
+            post_filter.CreateAttribute("filterparm:mode", names.Int, True).Set(int(parm))
+        elif name in ("vigcolor", "bloomcolor"):
+            post_filter.CreateAttribute("filterparm:" + name, names.Float3, True).Set(Gf.Vec3f(*parm))
+        else:
+            post_filter.CreateAttribute("filterparm:" + name, names.Float, True).Set(float(parm))
+    filters.CreateRelationship("orderedFilters").SetTargets([post_filter.GetPath()])
+    settings = stage.GetPrimAtPath(RENDER_SETTINGS)
+    if not settings or not settings.IsA(UsdRender.Settings):
+        settings = UsdRender.Settings.Define(stage, RENDER_SETTINGS).GetPrim()
+    settings.CreateRelationship("husk:orderedImageFilters").SetTargets([filters.GetPath()])
+    return filters
+
+
 # ---------------------------------------------------------------------- light
+
+# Nomad's diffuse is albedo x light x attenuation x N.L with no 1/pi ("our diffuse is not
+# divided by PI", shaders/shading/lighting.glsl), attenuation 1/d^2 for point and spot,
+# 1 for the sun. But its light uniform is colour x intensity / pi (Uniform::updateLights),
+# which cancels Karma's 1/pi diffuse: the intensities carry over as they are.
+NOMAD_TO_KARMA = 1.0
+
+
+@functools.lru_cache(maxsize=256)
+def spot_shaping(outer, softness):
+    """Karma (softness, focus) that best fits Nomad's spot falloff inside a half-angle cone.
+
+    Both put the inner cone at (1 - softness) x outer, but Nomad's ramp is x^2 of the linear
+    cosine ramp (Filament) while Karma's is a smoothstep times cos^focus (measured against
+    renders, rms 0.005). Grid search, weighted by solid angle; no IES, so nothing to rebake.
+    """
+    softness = min(max(softness, 0.0), 1.0)
+    if outer <= 0.0 or softness <= 0.0:
+        return softness, 0.0
+    theta = numpy.linspace(0.0, outer, 96)
+    cos = numpy.cos(theta)
+    weight = numpy.sin(theta) + 1e-3
+    cos_outer = math.cos(outer)
+
+    def ramp(soft):
+        span = max(math.cos((1.0 - soft) * outer) - cos_outer, 1e-9)
+        return numpy.clip((cos - cos_outer) / span, 0.0, 1.0)
+
+    target = ramp(softness) ** 2
+    softs = numpy.linspace(0.0, 1.0, 41)
+    focuses = numpy.concatenate(([0.0], numpy.geomspace(0.5, 2000.0, 60)))
+    x = numpy.stack([ramp(s) for s in softs])[:, None, :]
+    karma = x * x * (3.0 - 2.0 * x) * cos[None, None, :] ** focuses[None, :, None]
+    error = (((karma - target) ** 2) * weight).sum(-1)
+    i, j = numpy.unravel_index(error.argmin(), error.shape)
+    return float(softs[i]), float(focuses[j])
+
 
 def author_light(stage, path, light, scale=1.0, light_scale=1.0, matrix_values=None):
     kind = str(light.get("light_type", "point")).lower()
     if kind in ("directional", "sun"):
         prim = UsdLux.DistantLight.Define(stage, path)
         prim.CreateAngleAttr(math.degrees(float(light.get("angle", 0.0))))
-        intensity = float(light.get("intensity", 1.0))
+        # Nomad's angle only softens shadows; unnormalized, a 15 degree sun is 4 stops dimmer
+        prim.CreateNormalizeAttr(True)
+        intensity = float(light.get("intensity", 1.0)) * NOMAD_TO_KARMA
     elif kind == "area":  # legacy: area was removed from the protocol in 0.11.38
         prim = UsdLux.RectLight.Define(stage, path)
         prim.CreateWidthAttr(float(light.get("size", 1.0)) * scale or 1.0)
@@ -583,19 +823,29 @@ def author_light(stage, path, light, scale=1.0, light_scale=1.0, matrix_values=N
         intensity = float(light.get("factor", 1.0))
     else:  # POINT and SPOT are both sphere lights; SPOT adds a cone
         prim = UsdLux.SphereLight.Define(stage, path)
-        prim.CreateRadiusAttr(float(light.get("size", 0.0)) * scale)
-        prim.CreateTreatAsPointAttr(float(light.get("size", 0.0)) <= 0.0)
-        intensity = float(light.get("power", 1.0))
+        # a path tracer casts a spot's cone from every point of its sphere, widening the
+        # pool (Nomad's 3.1-unit spot: 1.7x) and brightening it; Nomad casts from the centre
+        size = 0.0 if kind == "spot" else float(light.get("size", 0.0))
+        prim.CreateRadiusAttr(size * scale)
+        prim.CreateTreatAsPointAttr(size <= 0.0)
+        # positions are scaled, so 1/d^2 needs scale^2 back; a sized light is Nomad's
+        # energy-conserving sphere, which a normalized Karma sphere matches at 4x (measured)
+        intensity = float(light.get("power", 1.0)) * NOMAD_TO_KARMA * scale * scale
+        if size > 0.0:
+            prim.CreateNormalizeAttr(True)
+            intensity *= 4.0
         if kind == "spot":
             shaping = UsdLux.ShapingAPI.Apply(prim.GetPrim())
             # Nomad sends the full outer cone; USD wants the half angle
             shaping.CreateShapingConeAngleAttr(math.degrees(float(light.get("spot_angle", 0.785))) / 2.0)
-            softness = float(light.get("spot_softness", 0.5))
+            outer = float(light.get("spot_angle", 0.785)) / 2.0
+            softness, focus = spot_shaping(outer, float(light.get("spot_softness", 0.5)))
             shaping.CreateShapingConeSoftnessAttr(softness)
+            shaping.CreateShapingFocusAttr(focus)
 
     prim.CreateIntensityAttr(intensity * light_scale)
     colour = light.get("color")
-    if colour is not None:
+    if colour is not None and not light.get("use_kelvin"):  # kelvin replaces colour (PROTOCOL 10)
         prim.CreateColorAttr(Gf.Vec3f(*colour[:3]))
     if light.get("use_kelvin"):
         prim.CreateEnableColorTemperatureAttr(True)

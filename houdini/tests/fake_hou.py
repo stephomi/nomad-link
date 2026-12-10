@@ -5,6 +5,7 @@ This is a test double, not an emulator: it records what the SOP code asks for
 and hands back plausible values, so the array bookkeeping in cook_in /
 send_geometry can be checked without a Houdini licence.
 """
+import contextlib
 import itertools
 import sys
 import types
@@ -101,6 +102,27 @@ class Geometry:
     def setGlobalAttribValue(self, name, value):
         self.globals[name] = value
 
+    def _from_string(self, kind, name, values):
+        floats = numpy.frombuffer(values, "<f4")
+        if kind is attribType.Point and name == "P":
+            self.points = floats.reshape(-1, 3).astype("f8")
+        else:
+            self._store(kind, name, floats)
+
+    def setPointFloatAttribValuesFromString(self, name, values, float_type=None):
+        self._from_string(attribType.Point, name, values)
+
+    def setVertexFloatAttribValuesFromString(self, name, values, float_type=None):
+        self._from_string(attribType.Vertex, name, values)
+
+    def copy(self, other):
+        self.points = numpy.array(other.points)
+        self.polygons = [list(face) for face in other.polygons]
+        self.attribs = dict(other.attribs)
+        self.values = {key: list(value) if isinstance(value, list) else numpy.array(value)
+                       for key, value in other.values.items()}
+        self.globals = dict(other.globals)
+
     # ---- reading (Out SOP)
     def intrinsicValue(self, name):
         return len(self.points) if name == "pointcount" else 0
@@ -147,6 +169,7 @@ class Parm:
 
 _session_ids = itertools.count(1)
 _instances = {}  # type name -> nodes created with that type_name
+_by_session = {}  # session id -> node, for hou.nodeBySessionId
 
 
 class NodeType:
@@ -164,7 +187,9 @@ class Node:
         self._parms = {key: Parm(self, key, value) for key, value in (parms or {}).items()}
         self._geometry = geometry if geometry is not None else Geometry()
         self.children = {}
+        self.invalidations = 0
         self._session_id = next(_session_ids)
+        _by_session[self._session_id] = self
         if type_name:
             _instances.setdefault(type_name, []).append(self)
 
@@ -198,6 +223,9 @@ class Node:
     def creator(self):
         raise Error("no creator in the test double")
 
+    def invalidateOutput(self):
+        self.invalidations += 1
+
 
 def install():
     """Put the fake in sys.modules so `import hou` picks it up."""
@@ -212,5 +240,7 @@ def install():
     module.sopNodeTypeCategory = lambda: "Sop"
     module.nodeType = lambda category, name: NodeType(name) if name in _instances else None
     module.node = lambda path: None
+    module.nodeBySessionId = _by_session.get
+    module.undos = types.SimpleNamespace(disabler=contextlib.nullcontext)
     sys.modules["hou"] = module
     return module

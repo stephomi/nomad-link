@@ -31,8 +31,8 @@ The assets are prebuilt — nothing to compile.
    Use whichever version folder matches your Houdini.
 3. If step 1 put the folder anywhere other than `~/nomad-link-houdini`, open the
    copied `nomad_link.json` in a text editor and point `NOMAD_LINK` at it.
-4. Start Houdini. **Nomad Link In** and **Nomad Link Out** are in the SOP tab
-   menu.
+4. Start Houdini. **Nomad Link In** and **Nomad Link Out** are under **Nomad** in
+   the SOP tab menu, **Nomad Link Import** under **Nomad** in the LOP tab menu.
 
 That one file puts both the assets and the Python on Houdini's path; it copies
 nothing into your Houdini preferences.
@@ -44,8 +44,8 @@ approve the request the first time. The bridge saves the pair token to
 `$HOUDINI_USER_PREF_DIR/nomad_link_tokens.json`, so later sessions reconnect
 silently.
 
-**Nomad → Houdini.** Drop a *Nomad Link In*, press **Connect** (leave Host empty
-to discover Nomad by UDP broadcast/Bonjour), then **Get Selection** or
+**Nomad → Houdini.** Drop a *Nomad Link In*, press **Connect** on its Connection tab
+(it discovers Nomad by UDP broadcast/Bonjour), then **Get Selection** or
 **Get Scene**. The SOP rebuilds itself as new data arrives, including live
 `mesh_delta` strokes, so it can sit in the network and keep up with sculpting.
 
@@ -70,7 +70,31 @@ replies to `request_selection` / `request_scene`. The same attributes travel
 back. The Out SOP sends n-gons as `face_format: "corners"` when Nomad advertises
 `ngon`, and fans them into triangles here otherwise.
 
-Both node types carry the same connection parameters, so you only connect once.
+**Nomad → Solaris.** *Nomad Link Import* (a LOP) puts the scene on a USD stage, with
+Nomad's materials as builders in the material library inside it. Its **Material**
+menu picks what they are built as: **MaterialX** (USD MaterialX Builders with
+OpenPBR, the default) or **Octane** (Octane Universal Materials). Octane reads only
+`displayColor` through MaterialX, so for Nomad's metal, roughness and opacity paint
+in Octane, choose Octane; its materials read the paint with Octane's vertex
+attribute nodes. **Import Lights**, **Import Cameras** and **Import Environment**,
+all on by default, bring Nomad's lights, cameras and environment (as a Dome Light,
+plus its background as a camera-only dome). The environment image is fetched from
+Nomad; **Environment Search Path** is the fallback for a Nomad that does not serve it.
+
+**Import Post-Processing** (on by default) turns Nomad's post settings into a COP
+image filter, the **Nomad Link Post** COP, on `/Render/rendersettings`. husk applies
+it to renders and the Karma viewport applies it live: tone mapping (including the
+Khronos curve Nomad uses while its post-processing is off), exposure, saturation,
+contrast, bloom, chromatic aberration, sharpness, scanlines, grain and vignette. Nomad's
+formulas are OpenCL ports; its bloom blur pyramid is rebuilt from stock Resample and
+Blur COPs calibrated against it. View the result through an untonemapped sRGB display
+transform, since the filter already ends in Nomad's display look. Colour curves are not
+carried yet; depth of field and ambient occlusion are Karma's own. Render settings at another path need the
+`/Render/ImageFilter/NomadPost` list added to their COP Image Filter Lists.
+
+To keep the scene as a USD file, put a File Cache LOP after the node.
+
+Every node type carries the same connection parameters, so you only connect once.
 
 ## Conventions
 
@@ -123,8 +147,8 @@ loaded: `hou.hda.loadedFiles()` lists `nomad_link.hda`.
 
 **Connect finds nothing.** Discovery needs both devices on the same network, and
 an iPad does not answer a UDP broadcast when it is asleep. Open Nomad's **Link**
-menu first, then type the device's address into **Host** if discovery still
-fails — that menu shows the address.
+menu first, then turn on **Use Custom Host** and type the device's address into
+**Host** if discovery still fails — that menu shows the address.
 
 **Meshes arrive inside-out.** Toggle **Flip Winding** on the node in question.
 
