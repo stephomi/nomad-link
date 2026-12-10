@@ -167,7 +167,7 @@ check("every array raw", arrays and all(entry["lz4"] is False for entry in array
 check("one embedded image", len(nom.json.get("images", [])) == 1)
 light_entry = nom_file.entry(nom, "lights", nodes["Light"].light)
 check("light keys", light_entry.get("type") == "spot" and "light_type" not in light_entry
-      and abs(light_entry["spot_angle"] - 0.8) < 1e-6 and light_entry["power"] == 500.0, str(light_entry))
+      and abs(light_entry["spot_angle"] - 0.8) < 1e-6 and abs(light_entry["power"] - 500.0 / addon.POWER_TO_WATTS) < 1e-4, str(light_entry))
 camera_entry = nom_file.entry(nom, "cameras", nodes["Camera"].camera)
 check("camera keys", abs(camera_entry.get("fovy", 0) - math.degrees(expected_fov)) < 1e-4
       and camera_entry["orthographic"] is False and len(camera_entry["pivot"]) == 3, str(camera_entry))
