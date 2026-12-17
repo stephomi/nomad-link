@@ -2,6 +2,12 @@
 
 Every release publishes the section named after its version as the release notes.
 
+## 0.11.52
+
+- A connection that finds no Nomad host reports `No Nomad host at this address` instead of
+  the socket error.
+- Blender: the Connect tooltip says to set Nomad's Link mode to Host first.
+
 ## 0.11.51
 
 - `shading_config` carries Nomad's background: `background_type` (environment, color or

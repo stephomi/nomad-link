@@ -11,7 +11,7 @@ import threading
 import time
 
 
-VERSION = "0.11.51"  # bridge_version the examples report (the extension uses its manifest)
+VERSION = "0.11.52"  # bridge_version the examples report (the extension uses its manifest)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DISCOVERY = b"NOMAD_LINK_DISCOVER 1"
 MAX_JSON = 50 << 20
@@ -221,7 +221,10 @@ class Connection:
         buffer = bytearray()
         pending = bytearray()
         try:
-            sock = socket.create_connection((host, port), timeout=5.0)
+            try:
+                sock = socket.create_connection((host, port), timeout=5.0)
+            except OSError:
+                raise ConnectionError("No Nomad host at this address") from None
             sock.setblocking(False)
             self._socket = sock
             self.status = "Connected"

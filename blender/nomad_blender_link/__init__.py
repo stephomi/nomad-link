@@ -3905,6 +3905,7 @@ def reset_link_state():
 class NOMAD_OT_connect(bpy.types.Operator):
     bl_idname = "nomad.connect"
     bl_label = "Connect"
+    bl_description = "Connect to Nomad. In Nomad, open Link and set Mode to Host first"
 
     def execute(self, context):
         prefs = preferences()
