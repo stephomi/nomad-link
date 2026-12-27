@@ -8,7 +8,7 @@
       "id": "nomad_blender_link",
       "name": "Nomad Blender Link",
       "tagline": "Exchange meshes, cameras, and sculpt edits with Nomad Sculpt",
-      "version": "0.11.52",
+      "version": "0.11.53",
       "type": "add-on",
       "maintainer": "Hexanomad",
       "license": [
@@ -18,9 +18,9 @@
       "permissions": {
         "network": "Discover and connect to Nomad Sculpt on the local network"
       },
-      "archive_url": "./nomad_blender_link-0.11.52.zip",
-      "archive_size": 87239,
-      "archive_hash": "sha256:beb1e2777e27c6136ab5756c53e0c3abcf597f1426f0325455faef295278ac86"
+      "archive_url": "./nomad_blender_link-0.11.53.zip",
+      "archive_size": 87381,
+      "archive_hash": "sha256:271010d1f6997676f69a4c6f17ba7353260faff6aae137f6fe4e4ebba657f978"
     }
   ]
 }

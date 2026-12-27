@@ -25,24 +25,31 @@ def check(label, condition, detail=""):
 
 
 # base quad; layer A lifts +1 nomad-Y at factor 0.5, layer B lifts +2 nomad-X but hidden,
-# lattice layer must be skipped, paint layer has no offsets
+# lattice and bend layers must be skipped, paint layer has no offsets, group settings
+# multiply into their layers
 base = numpy.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], "<f4")
 offsets_a = numpy.tile(numpy.array([[0, 1, 0]], "<f4"), (4, 1))
 offsets_b = numpy.tile(numpy.array([[2, 0, 0]], "<f4"), (4, 1))
 offsets_l = numpy.tile(numpy.array([[9, 9, 9]], "<f4"), (4, 1))
+offsets_g = numpy.tile(numpy.array([[0, 0, 1]], "<f4"), (4, 1))
 factor_a, factor_b = 0.5, 0.75
+factor_g, group_factor = 0.8, 0.5
 # the file stores COMPOSED positions: hidden B contributes nothing, lattice offsets do
 # contribute in Nomad but ride their own layer -- keep it zero-contribution here for clarity
-composed = base + factor_a * offsets_a
+composed = (base + factor_a * offsets_a + factor_g * group_factor * offsets_g).astype("<f4")
 faces = numpy.array([[0, 1, 2, 3]], "<i4")
 
-blobs = [composed.tobytes(), faces.tobytes(), offsets_a.tobytes(), offsets_b.tobytes(), offsets_l.tobytes()]
+blobs = [composed.tobytes(), faces.tobytes(), offsets_a.tobytes(), offsets_b.tobytes(), offsets_l.tobytes(),
+         offsets_g.tobytes()]
 offs, binary = [], b""
 for piece in blobs:
     offs.append(len(binary))
     binary += piece
 
+grouped = {"count": 4, "type": "f32vec3", "offset": offs[5], "length": offsets_g.nbytes}
 layers = [
+    {"name": "__bend", "factor": 1.0, "bend_origin": True, "visible_offset": False,
+     "offsets": {"count": 4, "type": "f32vec3", "offset": offs[4], "length": offsets_l.nbytes}},
     {"name": "Lift", "factor": factor_a, "visible": True,
      "offsets": {"count": 4, "type": "f32vec3", "offset": offs[2], "length": offsets_a.nbytes}},
     {"name": "Hidden", "factor": factor_b, "visible": False,
@@ -50,8 +57,12 @@ layers = [
     {"name": "Lattice", "factor": 1.0, "lattice_offset": True,
      "offsets": {"count": 4, "type": "f32vec3", "offset": offs[4], "length": offsets_l.nbytes}},
     {"name": "PaintOnly", "factor": 1.0},
+    {"name": "Grouped", "factor": factor_g, "offsets": grouped,
+     "group": {"name": "Poses", "id": 1, "factor": group_factor, "visible": True}},
+    {"name": "GroupHidden", "factor": 1.0, "offsets": grouped,
+     "group": {"name": "Off", "id": 2, "factor": 1.0, "visible": False}},
 ]
-mesh_entry = {"count_vertex": 4, "count_face": 1, "material": -1, "active_layer": 1,
+mesh_entry = {"count_vertex": 4, "count_face": 1, "material": -1, "active_layer": 2,
               "vertices": {"count": 4, "type": "f32vec3", "offset": offs[0], "length": composed.nbytes},
               "faces": {"count": 1, "type": "i32vec4", "offset": offs[1], "length": faces.nbytes},
               "layers": layers}
@@ -68,9 +79,9 @@ bpy.context.view_layer.update()
 
 obj = bpy.data.objects["Layered"]
 keys = obj.data.shape_keys.key_blocks if obj.data.shape_keys else []
-check("Basis + 3 user keys (lattice skipped)", len(keys) == 4,
+check("Basis + 5 user keys (lattice and bend skipped)", len(keys) == 6,
       [k.name for k in keys])
-if len(keys) == 4:
+if len(keys) == 6:
     to_b = addon.to_blender_vectors
     basis = numpy.array([list(d.co) for d in keys["Basis"].data])
     check("Basis is the backed-out base", numpy.allclose(basis, to_b(base), atol=1e-5))
@@ -84,7 +95,11 @@ if len(keys) == 4:
     paint = keys["PaintOnly"]
     check("paint-only key equals base", numpy.allclose(
         numpy.array([list(d.co) for d in paint.data]), to_b(base), atol=1e-5))
-    check("active = Hidden (file index 1 -> key 2)", obj.active_shape_key_index == 2,
+    in_group = keys["Grouped"]
+    check("Grouped value = factor * group factor",
+          abs(in_group.value - factor_g * group_factor) < 1e-6 and not in_group.mute, in_group.value)
+    check("GroupHidden muted by its group", keys["GroupHidden"].mute)
+    check("active = Hidden (file index 2 -> key 2)", obj.active_shape_key_index == 2,
           obj.active_shape_key_index)
 
     # the evaluated mesh must reproduce the composed positions Nomad displays

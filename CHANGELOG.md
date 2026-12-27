@@ -2,6 +2,15 @@
 
 Every release publishes the section named after its version as the release notes.
 
+## 0.11.53
+
+- `postprocess_config` carries Nomad's pixel art color levels:
+  `postprocess_pixel_art_levels_enable`, `postprocess_pixel_art_levels` and
+  `postprocess_pixel_art_dither`. `postprocess_pixel_art_allow_accumulate` is removed.
+- Blender: the `.nom` import applies the intensity and visibility of layer groups, to shape
+  keys and paint.
+- Blender: the `.nom` import of a bent mesh no longer adds a `__bend` shape key.
+
 ## 0.11.52
 
 - A connection that finds no Nomad host reports `No Nomad host at this address` instead of

@@ -4253,8 +4253,11 @@ def apply_nom_layers(obj, geometry):
     """The file's dense layer offsets as shape keys, in the wire's model: Basis holds the
     positions with every layer backed out, each key re-adds one layer at its factor. The
     file stores composed positions (the wire subtracts before sending), so the backing-out
-    happens here; lattice layers are internal and stay out, like the wire's user filter."""
-    layers = [layer for layer in geometry.layers if not layer["config"].get("lattice_offset")]
+    happens here; lattice and bend layers are internal and stay out, like the wire's user filter."""
+    def is_user(layer):
+        return not (layer["config"].get("lattice_offset") or layer["config"].get("bend_origin"))
+
+    layers = [layer for layer in geometry.layers if is_user(layer)]
     if not layers:
         return
     if len(layers) > 256:
@@ -4288,7 +4291,7 @@ def apply_nom_layers(obj, geometry):
 
     active = position = 0  # the file's index spans all layers, the keys only the user ones
     for index, layer in enumerate(geometry.layers):
-        if layer["config"].get("lattice_offset"):
+        if not is_user(layer):
             continue
         position += 1
         if index == geometry.active_layer:

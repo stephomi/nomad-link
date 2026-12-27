@@ -385,7 +385,8 @@ a type without shutting older peers out of the ones they already take.
   object's kind; the config alone changes nothing until a parameter is edited.
 
 `type` is `mesh`, or one of `box`, `sphere_cube`, `sphere_uv`, `icosahedron`, `cylinder`,
-`cone`, `torus`, `plane`, `tube`, `lathe`, `triplanar`. Treat an unknown name as absent.
+`cone`, `torus`, `plane`, `text`, `shape`, `head`, `tube`, `lathe`, `triplanar`. Treat an
+unknown name as absent.
 
 `config` is opaque and versioned by `format` only — its contents are Nomad's own
 parameters, and no peer needs them to draw the object, since the arrays already carry the
@@ -908,7 +909,9 @@ center at **-Z**, `u` increasing toward **+X**, and the top row at **+Y**;
 
         "postprocess_pixel_art_enable": false,
         "postprocess_pixel_art_ratio": 5,           // integer pixel size, [2, 10]
-        "postprocess_pixel_art_allow_accumulate": false,
+        "postprocess_pixel_art_levels_enable": false, // limit the number of colors
+        "postprocess_pixel_art_levels": 8,          // integer levels per sRGB channel, [2, 16]
+        "postprocess_pixel_art_dither": 0.5,        // [0, 1] ordered dithering between levels
 
         "postprocess_scanline_enable": false,
         "postprocess_scanline_factor": 1.0,         // [0, 1]

@@ -301,6 +301,17 @@ def test_composited():
     got = nom_file.composited(FakeGeometry)
     check(numpy.allclose(got["color"], base_dec, atol=1e-12), "hidden layer leaves the base")
 
+    # a group multiplies into its layers and hides them
+    group = {"id": 1, "factor": 0.5, "visible": True}
+    FakeGeometry.layers[0]["config"] = nom_file.layer_config({"factor": 0.7, "group": group})
+    got = nom_file.composited(FakeGeometry)
+    t = (alpha / 255.0)[:, None] * 0.35
+    check(numpy.allclose(got["color"], base_dec * (1 - t) + layer_dec * t, atol=1e-9), "group factor scales the paint")
+    group["visible"] = False
+    FakeGeometry.layers[0]["config"] = nom_file.layer_config({"factor": 0.7, "group": group})
+    got = nom_file.composited(FakeGeometry)
+    check(numpy.allclose(got["color"], base_dec, atol=1e-12), "hidden group leaves the base")
+
     # layer-only channel starts from the material value
     FakeGeometry.colors = None
     FakeGeometry.roughness = None

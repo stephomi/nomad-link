@@ -309,6 +309,15 @@ def scene(nom):
     return nodes
 
 
+def layer_config(source):
+    """The layer's settings with its group applied, as LayerConfig::ungroup."""
+    group = source.get("group")
+    if not isinstance(group, dict):
+        return source
+    return dict(source, factor=float(source.get("factor", 1.0)) * float(group.get("factor", 1.0)),
+                visible=source.get("visible", True) and group.get("visible", True))
+
+
 class Geometry:
     """The arrays needed to rebuild one mesh. Faces are Nomad's i32vec4 with w < 0
     marking a triangle; positions stay in Nomad space."""
@@ -323,7 +332,7 @@ class Geometry:
         self.active_layer = int(source.get("active_layer", -1))
         # dense per-vertex offsets and paint; a paint-only layer has no offsets, an
         # offsets-only layer no paint -- every entry stays, channels gate on their alpha
-        self.layers = [dict({"config": jlayer, "offsets": nom.array(jlayer, "offsets", "f32vec3")},
+        self.layers = [dict({"config": layer_config(jlayer), "offsets": nom.array(jlayer, "offsets", "f32vec3")},
                             **{key: nom.array(jlayer, key, kind) for key, kind in LAYER_PAINT.items()})
                        for jlayer in source.get("layers") or [] if isinstance(jlayer, dict)]
 
